@@ -25,7 +25,9 @@ import {
   Loader2,
   Calendar,
   Sparkles,
-  Info
+  Info,
+  Zap,
+  Trash2
 } from 'lucide-react';
 import { API_BASE_URL } from '../config';
 
@@ -37,6 +39,69 @@ const SCAM_CATEGORIES = [
   'E-commerce & Delivery',
   'Investment & Crypto',
   'Tech Support & Refund'
+];
+
+export const SAMPLE_INCIDENTS = [
+  {
+    name: "🏦 Bank & UPI Fraud",
+    desc: "Unauthorized ₹45,000 Debit",
+    data: {
+      email: 'victim.user@example.com',
+      phone_number: '9876543210',
+      scam_category: 'Bank & UPI Fraud',
+      incident_title: 'Unauthorized UPI debit of ₹45,000 via fake Discom electricity APK',
+      date_encountered: new Date().toISOString().split('T')[0],
+      attack_methodology: 'Received an SMS claiming power would be cut at 9:30 PM. Scammer asked to download electricity bill update APK which intercepted OTP and debited ₹45,000 via UPI.',
+      bank_name: 'HDFC Bank',
+      compromised_account: '50100234567890',
+      transaction_utr: 'UTR982134567890'
+    }
+  },
+  {
+    name: "🚨 CBI Digital Arrest",
+    desc: "Fake Arrest Warrant Extortion",
+    data: {
+      email: 'rajesh.sharma@gmail.com',
+      phone_number: '9821450192',
+      scam_category: 'CBI & Digital Arrest',
+      incident_title: 'Fake CBI Digital Arrest on Skype alleging money laundering',
+      date_encountered: new Date().toISOString().split('T')[0],
+      attack_methodology: 'Scammer called claiming my Aadhaar was linked to 24 illegal bank accounts in Mumbai. Threatened immediate arrest and forced me onto a 4-hour Skype call with a fake police officer backdrop.',
+      impersonated_agency: 'Central Bureau of Investigation (CBI)',
+      fake_warrant_number: 'CBI-HQ-WAR-2026-9814',
+      video_platform: 'Skype Video Call'
+    }
+  },
+  {
+    name: "📦 Parcel Delivery Scam",
+    desc: "Fake SwiftParcel Fee Coercion",
+    data: {
+      email: 'grace.williams@adatum.net',
+      phone_number: '9810012345',
+      scam_category: 'E-commerce & Delivery',
+      incident_title: 'SwiftParcel Express failed delivery fee extortion',
+      date_encountered: new Date().toISOString().split('T')[0],
+      attack_methodology: 'Received notification claiming a parcel was on hold due to incomplete address. Demanded immediate payment of EUR 1.99 via unverified link within 24 hours under threat of package return.',
+      impersonated_courier: 'SwiftParcel Express',
+      fake_tracking_number: '485095',
+      redelivery_fee: 'EUR 1.99'
+    }
+  },
+  {
+    name: "💼 Telegram Task Fraud",
+    desc: "YouTube Likes Investment Trap",
+    data: {
+      email: 'priya.singh@yahoo.com',
+      phone_number: '9845012345',
+      scam_category: 'Part-Time Job / Task',
+      incident_title: 'Telegram part-time YouTube video like job trap',
+      date_encountered: new Date().toISOString().split('T')[0],
+      attack_methodology: 'Recruited via WhatsApp to like YouTube videos for ₹150 each. After paying ₹3,000 in advance for VIP tasks, the coordinator blocked me and refused withdrawal.',
+      recruiting_platform: 'Telegram (@Global_Task_Coordinator)',
+      task_type: 'YouTube Video Likes & Prepaid Tasks',
+      scammer_wallet: 'scammer.taskpay@okhdfcbank'
+    }
+  }
 ];
 
 export const ReportIncident = ({ onReportSuccess }) => {
@@ -96,6 +161,78 @@ export const ReportIncident = ({ onReportSuccess }) => {
     const { name, value } = e.target;
     setFormData((prev) => ({ ...prev, [name]: value }));
     if (error) setError(null);
+  };
+
+  // 1-Click Demo Sample Autofill Handler
+  const handleAutofill = (sampleData) => {
+    // Reset all fields first to prevent cross-category leakage, then merge sample
+    setFormData({
+      email: '',
+      phone_number: '',
+      scam_category: 'Bank & UPI Fraud',
+      incident_title: '',
+      date_encountered: new Date().toISOString().split('T')[0],
+      attack_methodology: '',
+      bank_name: '',
+      compromised_account: '',
+      transaction_utr: '',
+      impersonated_agency: '',
+      fake_warrant_number: '',
+      video_platform: '',
+      delivery_platform: '',
+      spoofed_sender_id: '',
+      malicious_url: '',
+      recruiting_platform: '',
+      task_type: '',
+      scammer_wallet: '',
+      impersonated_courier: '',
+      fake_tracking_number: '',
+      redelivery_fee: '',
+      fake_trading_url: '',
+      asset_class: '',
+      scammer_deposit_address: '',
+      impersonated_software: '',
+      remote_access_tool: '',
+      payment_demanded: '',
+      ...sampleData
+    });
+    setError(null);
+    setSuccess(null);
+  };
+
+  // Reset form to blank
+  const handleResetForm = () => {
+    setFormData({
+      email: '',
+      phone_number: '',
+      scam_category: 'Bank & UPI Fraud',
+      incident_title: '',
+      date_encountered: new Date().toISOString().split('T')[0],
+      attack_methodology: '',
+      bank_name: '',
+      compromised_account: '',
+      transaction_utr: '',
+      impersonated_agency: '',
+      fake_warrant_number: '',
+      video_platform: '',
+      delivery_platform: '',
+      spoofed_sender_id: '',
+      malicious_url: '',
+      recruiting_platform: '',
+      task_type: '',
+      scammer_wallet: '',
+      impersonated_courier: '',
+      fake_tracking_number: '',
+      redelivery_fee: '',
+      fake_trading_url: '',
+      asset_class: '',
+      scammer_deposit_address: '',
+      impersonated_software: '',
+      remote_access_tool: '',
+      payment_demanded: ''
+    });
+    setError(null);
+    setSuccess(null);
   };
 
   // Submission handler packaging exact JSON structure
@@ -259,6 +396,69 @@ export const ReportIncident = ({ onReportSuccess }) => {
         <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 font-medium">
           Submit fraudulent activity to the national intelligence register. Dynamic parameters adapt automatically to the attack vector.
         </p>
+      </div>
+
+      {/* ─── QUICK AUTOFILL / DEMO PRESETS BAR ─── */}
+      <div className="p-4 sm:p-5 rounded-2xl bg-cyan-50/70 dark:bg-[#040711] border border-cyan-200/90 dark:border-cyan-500/30 space-y-3.5 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <span className="p-2 rounded-xl bg-cyan-500/15 text-cyan-600 dark:text-[#00e5ff]">
+              <Sparkles className="w-4 h-4 animate-pulse" />
+            </span>
+            <div>
+              <p className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
+                Demo & Presentation Mode:
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                Click any sample below to autofill the form with a verified threat incident scenario
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              id="autofill-sample-btn"
+              type="button"
+              onClick={() => handleAutofill(SAMPLE_INCIDENTS[0].data)}
+              className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white font-black text-xs flex items-center gap-1.5 shadow-md shadow-cyan-500/20 active:scale-95 transition-all cursor-pointer"
+            >
+              <Zap className="w-3.5 h-3.5 text-yellow-300 fill-yellow-300" />
+              <span>⚡ Auto-Fill Sample Incident</span>
+            </button>
+
+            {(formData.incident_title || formData.email || formData.phone_number) && (
+              <button
+                type="button"
+                onClick={handleResetForm}
+                className="px-3 py-2 rounded-xl text-xs font-bold text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 transition-all flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 1-Click Scenario Chips */}
+        <div className="flex flex-wrap gap-2 pt-2 border-t border-cyan-200/60 dark:border-white/5">
+          {SAMPLE_INCIDENTS.map((sample, idx) => (
+            <button
+              key={idx}
+              type="button"
+              onClick={() => handleAutofill(sample.data)}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-all flex items-center gap-1.5 shadow-xs active:scale-95 cursor-pointer ${
+                formData.incident_title === sample.data.incident_title
+                  ? 'bg-cyan-500 text-white border-cyan-500 shadow-sm shadow-cyan-500/25'
+                  : 'bg-white dark:bg-slate-800/80 hover:bg-cyan-50 dark:hover:bg-cyan-950/40 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-cyan-400'
+              }`}
+            >
+              <span>{sample.name}</span>
+              <span className={`text-[10px] ${formData.incident_title === sample.data.incident_title ? 'text-white/80' : 'text-slate-400 dark:text-slate-500'}`}>
+                ({sample.desc})
+              </span>
+            </button>
+          ))}
+        </div>
       </div>
 
       {/* Success Alert */}
@@ -763,10 +963,25 @@ export const ReportIncident = ({ onReportSuccess }) => {
           )}
         </div>
 
-        {/* SUBMIT BUTTON */}
+        {/* SUBMIT BUTTON ROW */}
         <div className="pt-4 border-t border-slate-200 dark:border-white/10 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="text-xs text-slate-500 dark:text-slate-400">
-            <span className="text-rose-500 font-bold">*</span> Mandatory fields for national intelligence ingestion.
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => handleAutofill(SAMPLE_INCIDENTS[0].data)}
+              className="text-xs font-bold text-cyan-600 dark:text-[#00e5ff] hover:underline flex items-center gap-1.5 cursor-pointer"
+            >
+              <Zap className="w-3.5 h-3.5 text-yellow-500 fill-yellow-500" />
+              <span>⚡ Quick Auto-Fill Sample</span>
+            </button>
+            <span className="text-slate-300 dark:text-slate-700 hidden sm:inline">•</span>
+            <button
+              type="button"
+              onClick={handleResetForm}
+              className="text-xs font-semibold text-slate-400 hover:text-rose-500 transition-colors cursor-pointer"
+            >
+              Reset Form
+            </button>
           </div>
 
           <button
