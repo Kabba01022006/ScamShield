@@ -164,7 +164,7 @@ function stripRtf(rtf) {
 function parseRawEmail(rawInput) {
   const raw = stripRtf(rawInput);
   if (!raw || !raw.trim()) {
-    return { sender: '', subject: '', spf: 'unknown', attachments: [], body: '' };
+    return { sender: '', replyTo: '', subject: '', spf: 'unknown', attachments: [], body: '' };
   }
 
   // 1. Sender
@@ -173,6 +173,14 @@ function parseRawEmail(rawInput) {
   if (fromMatch) {
     const emailInside = fromMatch[1].match(/<([^>]+)>/);
     sender = emailInside ? emailInside[1].trim() : fromMatch[1].trim();
+  }
+
+  // 1b. Reply-To
+  let replyTo = '';
+  const replyMatch = raw.match(/(?:^|\n)Reply-To:\s*([^\r\n]+)/i);
+  if (replyMatch) {
+    const emailInside = replyMatch[1].match(/<([^>]+)>/);
+    replyTo = emailInside ? emailInside[1].trim() : replyMatch[1].trim();
   }
 
   // 2. Subject
@@ -218,7 +226,7 @@ function parseRawEmail(rawInput) {
     body = raw.trim();
   }
 
-  return { sender, subject, spf, attachments, body };
+  return { sender, replyTo, subject, spf, attachments, body };
 }
 
 export const AiScamAnalyzer = ({ onExportToReport }) => {
@@ -534,6 +542,7 @@ export const AiScamAnalyzer = ({ onExportToReport }) => {
           payload = {
             rawEmail: rawEmailText.trim(),
             sender: parsedRawEmail.sender,
+            replyTo: parsedRawEmail.replyTo,
             subject: parsedRawEmail.subject,
             body: parsedRawEmail.body,
             headers: { spf: parsedRawEmail.spf },

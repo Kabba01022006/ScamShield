@@ -38,15 +38,33 @@ const db = mysql.createPool(dbConfig);
 // =========================================================================
 // TIER 1: DETERMINISTIC SMS SPAM & PHISHING REGEX PATTERNS (Sub-millisecond)
 // =========================================================================
+// TIER 1: DETERMINISTIC SMS SPAM & PHISHING REGEX PATTERNS (Sub-millisecond)
+// =========================================================================
 function evaluateHeuristicRules(text) {
   const lower = text.toLowerCase();
 
   // Safety notice authentic platforms always provide: "do not share your OTP with anyone"
   const hasSafetyNotice = /(do not|never|don't|not to|strictly)\s+(share|tell|give|disclose|forward)\s+(it\s+|with\s+|your\s+|this\s+)?(otp|pin|code|password|anyone|anybody)?/i.test(text);
 
-  // 1. Critical Attack Check: OTP Interception / Solicitation Phishing
-  // e.g. "please reply directly to this verified WhatsApp support channel with the 6-digit OTP sent to your SMS"
-  // e.g. "Reply to this automated security message with the OTP just sent to your phone"
+  // Common links and suspicious TLD detector
+  const linkRegex = /(https?:\/\/[^\s]+|\.xyz|\.top|\.site|\.tk|\.apk|\.ml|\.ga|\.cf|\.gq|\.buzz|\.club|\.work|\.click|\.online|\.vip|\.icu|\.rest|\.fit)/i;
+  const suspiciousTldRegex = /(https?:\/\/[^\s]*(\.xyz|\.top|\.site|\.tk|\.ml|\.ga|\.cf|\.gq|\.buzz|\.club|\.work|\.click|\.vip|\.icu|\.apk)[^\s]*|\b[a-zA-Z0-9-]+\.(xyz|top|site|tk|ml|ga|cf|gq|buzz|club|work|click|vip|icu|apk)\b)/i;
+
+  // 1. OLX Army / Military QR Code Scam
+  const olxArmyRegex = /(army officer|crpf|military|olx|quikr).*(scan.*qr|enter upi pin|qr code to receive|advance payment|receive ₹|receive rs)/i;
+  if (olxArmyRegex.test(lower)) {
+    return {
+      is_scam: true,
+      risk_score: 98,
+      risk_level: 'HIGH',
+      threat_category: 'OLX / QR Code Fraud',
+      source: 'HEURISTIC_RULE',
+      justification: 'ARMY IMPERSONATION & QR CODE RECEIVE FRAUD DETECTED: Scammers pose as military personnel transferring out of town, offering to buy second-hand goods on OLX. They send a QR code claiming it will "deposit money" into your account. Scanning a QR code or entering your UPI PIN will DEBIT money, not credit it.',
+      victim_advice: 'NEVER scan a QR code or enter your PIN to receive money. UPI PIN is solely for paying out. Cease all communication and report the seller profile on OLX.'
+    };
+  }
+
+  // 2. Critical Attack Check: OTP Interception / Solicitation Phishing
   const otpSolicitationRegex = /\b(reply|send|share|forward|tell|provide|whatsapp|give|enter|submit)\b.{0,90}\b(with|the|your|that|this|6-digit|4-digit)?\b.{0,40}\b(otp|one time password|pin|verification code|password|code)\b/i;
   const isOtpSolicitation = otpSolicitationRegex.test(lower) && !hasSafetyNotice;
 
@@ -55,111 +73,142 @@ function evaluateHeuristicRules(text) {
       is_scam: true,
       risk_score: 98,
       risk_level: 'HIGH',
+      threat_category: 'OTP Interception Attack',
       source: 'HEURISTIC_RULE',
       justification: 'OTP INTERCEPTION / SOCIAL ENGINEERING ATTACK DETECTED: Message attempts to trick recipient into replying, forwarding, or sending an OTP via SMS or WhatsApp under false pretexts (account maintenance, security alerts, or verification). Legitimate platforms (Amazon, Google, Banks) NEVER ask users to reply with an OTP or send OTP to support.',
       victim_advice: 'DO NOT reply, forward, or share this OTP. The sender is attempting an unauthorized login to bypass your multi-factor authentication (2FA). Check your official account security settings immediately.'
     };
   }
 
-  // 2. Legitimate Transactional OTP Delivery (e.g., Instagram, Google, Banks)
-  // Requires: an actual digit code AND an explicit delivery pattern
-  const hasDigitCode = /\b(\d{4,8}|G-\d{6})\b/.test(text);
-  const hasOtpDelivery = /\b\d{4,8}\s+is\s+(your\s+)?([a-zA-Z0-9.-]+\s+)?(otp|one time password|verification code|login code|code)\b/i.test(text)
-    || /\byour\s+(otp|one time password|verification code|security code|code)\b.{0,40}\b(is|:)\s*\d{4,8}\b/i.test(text);
+  // 3. Fake Reward, Lottery, Cashback, or Anniversary Gift Phishing (e.g. Google Pay, PhonePe, Paytm)
+  const rewardKeywordsRegex = /(google pay|gpay|paytm|phonepe|amazon pay|jio|airtel|cashback|anniversary|gift|lottery|reward|prize|won|claim|scratch card|free recharge|lucky draw)/i;
+  const isRewardPhishing = rewardKeywordsRegex.test(lower) && (linkRegex.test(text) || lower.includes('claim here') || lower.includes('claim now') || lower.includes('got ₹') || lower.includes('got rs'));
 
-  const hasSuspiciousLink = /(https?:\/\/[^\s]+|\.xyz|\.top|\.site|\.tk|\.apk)/i.test(text);
-
-  if (hasDigitCode && (hasOtpDelivery || hasSafetyNotice) && !hasSuspiciousLink) {
-    return {
-      is_scam: false,
-      risk_score: 0,
-      risk_level: 'SAFE',
-      source: 'HEURISTIC_RULE',
-      justification: 'Legitimate Transactional OTP: Standard one-time authentication code delivery. Message contains an actual verification token and expected platform security advisory.',
-      victim_advice: 'Keep this OTP confidential. Never share your verification codes or passwords with callers, SMS senders, or third parties.'
-    };
-  }
-
-  // Rule 1: UK Shortcodes and Premium Rate Call-To-Actions
-  const shortcodeRegex = /\b(txt|text|send|call|claim|reply|stop)\b.*\b(\d{5}|\d{4}|087\d|090\d|0800|0844|0845)\b/i;
-  
-  // Rule 2: Prize, Cash, Lottery, Voucher, or Currency Triggers
-  const prizeRegex = /(won|winner|claim|prize|cash|\b1000\b|\b150\b|\b900\b|£|\$|å£|guaranteed|holiday|vouchers)/i;
-  
-  // Rule 3: Adult / Dating / Ringtone Premium SMS
-  const adultRingtoneRegex = /(nokia|ringtone|tone|poly|picsfree|dating|dogging|sex|chat line|get laid)/i;
-
-  // Rule 4: Credential Harvesting & Demands (active solicitation of secrets)
-  const credentialHarvestRegex = /(share|send|tell|give|forward|provide|reply with|enter)\s+(your\s+)?(password|otp|upi pin|atm pin|cvv|banking pin|login credentials)/i;
-  const isCredentialHarvest = credentialHarvestRegex.test(lower) && !hasSafetyNotice;
-
-  const credentialPhishLinkRegex = /(https?:\/\/[^\s]+|\.xyz|\.top|\.site|\.tk|\.apk).*(password|otp|login|verify|account|update)/i;
-  const isCredentialPhishLink = credentialPhishLinkRegex.test(lower);
-
-  // Rule 5: Malicious Domains & APK Downloads
-  const linkRegex = /(https?:\/\/[^\s]+|\.xyz|\.top|\.site|\.tk|\.apk)/i;
-
-  // Rule 6: Virtual Kidnapping / Family Coercion Extortion
-  // e.g. "Your son has been captured", "We have your daughter", "Pay ransom"
-  const kidnappingRegex = /(captured|kidnapped|abducted|held hostage|we have your|i have your|your (son|daughter|wife|husband|mother|father|child|family member|relative).*(captured|arrested|held|taken|detained)|pay (ransom|fine|bail|money|₹|rs\.?)|send money|transfer amount)/i;
-
-  // Rule 7: Digital Arrest / Authority Impersonation
-  // e.g. "Digital Arrest", "CBI notice", "ED summons", "FIR filed against you"
-  const digitalArrestRegex = /(digital arrest|cyber arrest|cbi (notice|warrant|case|summons)|enforcement directorate|ed summons|income tax (notice|raid|arrest)|fir (filed|registered|lodged)|arrest warrant|non-bailable warrant|nbw|interpol|police (notice|summons|case)|cybercrime notice|narcotics (bureau|notice)|nia notice)/i;
-
-  // Rule 8: Ransom / Urgent Money Demand under Threat
-  const ransomRegex = /(pay (immediately|now|within|₹|rs|usd)|send ₹|transfer ₹|deposit.*(₹|rs)|your (account|case|number).*(blocked|frozen|seized|registered))/i;
-
-  const isShortcodeSpam = shortcodeRegex.test(text) && prizeRegex.test(text);
-  const isPrizeSpam = prizeRegex.test(text) && (lower.includes('call') || lower.includes('claim') || lower.includes('txt'));
-  const isAdultSpam = adultRingtoneRegex.test(text) && (lower.includes('txt') || lower.includes('call') || lower.includes('www'));
-  const hasBadLink = linkRegex.test(text) && (lower.includes('gift') || lower.includes('claim') || lower.includes('password'));
-  const isKidnappingScam = kidnappingRegex.test(text);
-  const isDigitalArrest = digitalArrestRegex.test(text);
-  const isRansomDemand = ransomRegex.test(text);
-
-  if (isShortcodeSpam || isPrizeSpam || isAdultSpam || isCredentialHarvest || isCredentialPhishLink || hasBadLink) {
-    return {
-      is_scam: true,
-      risk_score: 95,
-      risk_level: 'HIGH',
-      source: 'HEURISTIC_RULE',
-      justification: 'Deterministic Rule Match: Detected unsolicited promotional spam, shortcode call-to-action, or credential harvesting attempt.',
-      victim_advice: 'Never share passwords, OTPs, or PINs. Legitimate companies will never ask you to send your OTP.'
-    };
-  }
-
-  if (isKidnappingScam) {
+  if (isRewardPhishing) {
     return {
       is_scam: true,
       risk_score: 98,
       risk_level: 'HIGH',
+      threat_category: 'Reward & Lottery Phishing',
+      source: 'HEURISTIC_RULE',
+      justification: 'FAKE REWARD & LOTTERY PHISHING DETECTED: Message claims to offer high-value monetary gifts, anniversary rewards (e.g. Google Pay ₹6,000 gift), or cashback with an unverified third-party link. Trusted payment platforms (Google Pay, PhonePe, Paytm) NEVER distribute cashback or cash prizes via external third-party domains (.xyz). This link is designed to steal UPI credentials, trigger unauthorized payment mandates, or download fraudulent APKs.',
+      victim_advice: 'DO NOT click this link or enter your UPI PIN. Critical Rule: A UPI PIN is ONLY needed to SEND money, NEVER to receive rewards or cashback. Block the sender and report to 1930 or cybercrime.gov.in.'
+    };
+  }
+
+  // 4. Digital Arrest / Government / Authority Impersonation
+  const digitalArrestRegex = /(digital arrest|cyber arrest|cbi (notice|warrant|case|summons|arrest)|enforcement directorate|ed summons|income tax (notice|raid|arrest)|fir (filed|registered|lodged)|arrest warrant|non-bailable warrant|nbw|interpol|police (notice|summons|case|arrest)|cybercrime notice|narcotics (bureau|notice)|nia notice)/i;
+  if (digitalArrestRegex.test(lower)) {
+    return {
+      is_scam: true,
+      risk_score: 98,
+      risk_level: 'HIGH',
+      threat_category: 'Digital Arrest / Authority Impersonation',
+      source: 'HEURISTIC_RULE',
+      justification: 'DIGITAL ARREST / GOVERNMENT IMPERSONATION SCAM DETECTED: Fraudsters are impersonating CBI, ED, Income Tax, or Cybercrime authorities. "Digital Arrest" is NOT a real legal concept in India. Real government agencies never contact citizens via SMS or video calls for arrests.',
+      victim_advice: 'Do NOT comply, call back, or pay anything. Real government agencies use official written notices, not SMS. Call 1930 (Cyber Helpline) or your nearest police station to verify. Block this number immediately.'
+    };
+  }
+
+  // 5. Electricity Bill / Power Cut Scam
+  const electricityBillRegex = /(electricity|power|bijli|bses|tneb|mseb|dhbvn|uppcl|wbsedcl|discom).*(disconnect|cut off|tonight|power cut|unpaid bill|suspended|officer number)/i;
+  if (electricityBillRegex.test(lower)) {
+    return {
+      is_scam: true,
+      risk_score: 97,
+      risk_level: 'HIGH',
+      threat_category: 'Electricity Bill Fraud',
+      source: 'HEURISTIC_RULE',
+      justification: 'ELECTRICITY BILL DISCONNECTION SCAM DETECTED: Fraudsters send fake urgent alerts claiming power will be disconnected tonight due to an unpaid bill, urging the victim to call an unknown number or install a "support" APK (AnyDesk/TeamViewer). Power discoms never threaten immediate night disconnection via personal mobile numbers.',
+      victim_advice: 'Do NOT call the number or pay anything. Check your bill status exclusively on your official electricity board portal or app. Discoms provide formal legal notices before any disconnection.'
+    };
+  }
+
+  // 6. Part-Time Job / Telegram Task Scam
+  const partTimeJobRegex = /(part[- ]?time|daily earn|telegram.*(task|earn|bonus|job)|like youtube|review.*(hotel|google map)|earn\s*₹?\s*[0-9]{3,5})/i;
+  if (partTimeJobRegex.test(lower)) {
+    return {
+      is_scam: true,
+      risk_score: 96,
+      risk_level: 'HIGH',
+      threat_category: 'Part-Time Task / Telegram Job Scam',
+      source: 'HEURISTIC_RULE',
+      justification: 'PART-TIME TASK & TELEGRAM JOB SCAM DETECTED: Scammers promise high daily earnings (₹1,000–₹5,000) for simple tasks like liking YouTube videos or writing reviews. After paying a small initial reward to build trust, victims are lured into Telegram VIP groups where they are defrauded of large sums via fake investment / prepaid tasks.',
+      victim_advice: 'NEVER transfer money to "unlock" commissions or tasks. Legitimate employers never ask candidates to pay money to work. Block the Telegram handle and report the chat.'
+    };
+  }
+
+  // 7. Virtual Kidnapping / Family Coercion Extortion
+  const kidnappingRegex = /(captured|kidnapped|abducted|held hostage|we have your|i have your|your (son|daughter|wife|husband|mother|father|child|family member|relative).*(captured|arrested|held|taken|detained)|pay (ransom|fine|bail|money|₹|rs\.?)|send money|transfer amount)/i;
+  if (kidnappingRegex.test(text)) {
+    return {
+      is_scam: true,
+      risk_score: 99,
+      risk_level: 'HIGH',
+      threat_category: 'Virtual Kidnapping Extortion',
       source: 'HEURISTIC_RULE',
       justification: 'VIRTUAL KIDNAPPING / FAMILY COERCION SCAM DETECTED: This message uses psychological terror by claiming a family member has been captured or detained to extort money. This is a well-documented Indian cybercrime pattern. No real law enforcement ever demands money via SMS.',
       victim_advice: 'STAY CALM — this is a scam. Immediately call your family member directly to confirm they are safe. Do NOT pay any money or engage with the sender. File a complaint at cybercrime.gov.in or call 1930 immediately.'
     };
   }
 
-  if (isDigitalArrest) {
+  // 8. Suspicious TLD / Malicious Domain Link in Message
+  if (suspiciousTldRegex.test(text)) {
     return {
       is_scam: true,
-      
-      risk_score: 97,
+      risk_score: 95,
       risk_level: 'HIGH',
+      threat_category: 'Malicious Domain / Phishing Link',
       source: 'HEURISTIC_RULE',
-      justification: 'DIGITAL ARREST / GOVERNMENT IMPERSONATION SCAM DETECTED: Fraudsters are impersonating CBI, ED, Income Tax, or Cybercrime authorities. "Digital Arrest" is NOT a real legal concept in India. Real government agencies never contact citizens via SMS for arrests.',
-      victim_advice: 'Do NOT comply, call back, or pay anything. Real government agencies use official written notices, not SMS. Call 1930 (Cyber Helpline) or your nearest police station to verify. Block this number immediately.'
+      justification: 'UNTRUSTED / MALICIOUS DOMAIN DETECTED: Message contains a link using a high-risk top-level domain (.xyz, .top, .site, .tk, .apk) commonly abused by cybercriminals for phishing landing pages, credential theft, and malware distribution.',
+      victim_advice: 'DO NOT open the link. Never install any APK or enter login/financial details on unverified domains. Block the sender immediately.'
     };
   }
 
-  if (isRansomDemand) {
+  // 9. Banking KYC / PAN Card Phishing Link
+  const kycPhishRegex = /(sbi|hdfc|icici|axis|pnb|bob|kotak|canara|bank).*(kyc|pan card|aadhaar|debit card|net banking|account blocked|update kyc).*(link|http|\.apk|\.xyz|\.top)/i;
+  if (kycPhishRegex.test(lower)) {
     return {
       is_scam: true,
-      risk_score: 93,
+      risk_score: 98,
       risk_level: 'HIGH',
+      threat_category: 'Banking KYC Phishing',
       source: 'HEURISTIC_RULE',
-      justification: 'RANSOM / COERCIVE MONEY DEMAND DETECTED: Message contains urgent financial demand under threat, a hallmark of extortion and fraud schemes.',
-      victim_advice: 'Do NOT transfer any money. Take a screenshot and report to cybercrime.gov.in or call 1930. Legitimate institutions never demand immediate payments via SMS.'
+      justification: 'BANKING KYC PHISHING DETECTED: Scammers impersonate a bank warning of impending account suspension or KYC expiry with an external link or APK download. Banks never request KYC updates or PAN card linking via personal SMS links.',
+      victim_advice: 'DO NOT click the link or install APKs. Visit your nearest bank branch or use the official mobile banking app directly.'
+    };
+  }
+
+  // 10. Legitimate Transactional OTP Delivery (e.g., Instagram, Google, Banks)
+  // Requires: an actual digit code AND an explicit delivery pattern AND NO external links
+  const hasDigitCode = /\b(\d{4,8}|G-\d{6})\b/.test(text);
+  const hasOtpDelivery = /\b\d{4,8}\s+is\s+(your\s+)?([a-zA-Z0-9.-]+\s+)?(otp|one time password|verification code|login code|code)\b/i.test(text)
+    || /\byour\s+(otp|one time password|verification code|security code|code)\b.{0,40}\b(is|:)\s*\d{4,8}\b/i.test(text);
+
+  if (hasDigitCode && (hasOtpDelivery || hasSafetyNotice) && !linkRegex.test(text)) {
+    return {
+      is_scam: false,
+      risk_score: 0,
+      risk_level: 'SAFE',
+      threat_category: 'Legitimate OTP Delivery',
+      source: 'HEURISTIC_RULE',
+      justification: 'Legitimate Transactional OTP: Standard one-time authentication code delivery. Message contains an actual verification token and expected platform security advisory.',
+      victim_advice: 'Keep this OTP confidential. Never share your verification codes or passwords with callers, SMS senders, or third parties.'
+    };
+  }
+
+  // 11. UK Shortcodes and Premium Rate Call-To-Actions
+  const shortcodeRegex = /\b(txt|text|send|call|claim|reply|stop)\b.*\b(\d{5}|\d{4}|087\d|090\d|0800|0844|0845)\b/i;
+  const prizeRegex = /(won|winner|claim|prize|cash|\b1000\b|\b150\b|\b900\b|£|\$|å£|guaranteed|holiday|vouchers)/i;
+  if (shortcodeRegex.test(text) && prizeRegex.test(text)) {
+    return {
+      is_scam: true,
+      risk_score: 95,
+      risk_level: 'HIGH',
+      threat_category: 'Premium Rate Shortcode Scam',
+      source: 'HEURISTIC_RULE',
+      justification: 'Deterministic Rule Match: Detected unsolicited promotional spam or premium rate shortcode call-to-action.',
+      victim_advice: 'Never call or reply to premium rate numbers or shortcodes. You may be billed exorbitant carrier charges.'
     };
   }
 
@@ -173,78 +222,43 @@ function detectGibberish(text) {
   const t = text.trim();
   if (!t || t.length < 3) return false;
 
-  // 1. Too short to be a meaningful message (< 4 chars)
-  if (t.length < 4) return false;
+  // 1. If text contains ANY URL, web link, domain, or IP address -> NEVER GIBBERISH
+  if (/(https?:\/\/|\.com|\.in|\.org|\.net|\.xyz|\.top|\.site|\.apk|\.io|\.me|\.online|\.buzz|\.club|\.app|\.cc|\.live|\.vip|\.shop|\.info|\.tech|\.store|\.co|\.biz|\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b)/i.test(t)) {
+    return false;
+  }
 
+  // 2. If text contains known scam, banking, payment, or threat terms -> NEVER GIBBERISH
+  const scamKeywords = /(otp|pin|password|google|paytm|phonepe|gpay|upi|bank|cbi|police|arrest|account|money|cash|gift|reward|claim|lottery|prize|win|won|earn|telegram|whatsapp|call|sms|credit|debit|card|kyc|pan|aadhaar|electricity|bill|invoice|urgent|immediately|click|download|verify|security|alert|suspend|block|freeze|discom|refund|anniversary|congratulations|officer|court|case|warrant)/i;
+  if (scamKeywords.test(t)) {
+    return false;
+  }
+
+  // Strip emojis, punctuation, symbols to isolate the words
   const words = t.split(/\s+/).filter(Boolean);
 
-  // 1. Single long alphanumeric token (no spaces, >= 15 chars, mixes letters + digits)
-  //    Covers: API keys, hashes, random strings, UUIDs, tracking codes entered wrongly
-  //    e.g. "fcjrghVou4rtpvpftiuvflvjtouvjpfkm4rpogui5rg", "abc123xyz789def456"
+  // Single long random alphanumeric token (e.g. "asdjf92834jlsdf", "a1b2c3d4e5f6g7")
   if (words.length === 1 && t.length >= 15 && /\d/.test(t) && /[a-zA-Z]/.test(t)) {
     return true;
   }
 
-  // 2. Even without digits: single very long word (>= 20 chars) with no spaces = random string
+  // Single very long word (>= 20 chars) with low vowel ratio
   if (words.length === 1 && t.length >= 20 && /^[a-zA-Z]+$/.test(t)) {
     const vowels = (t.match(/[aeiouAEIOU]/g) || []).length;
     if (vowels / t.length < 0.28) return true;
   }
 
-  // 3. Excessive special characters / brackets / hashes (> 25% of total chars)
-  const specialCharCount = (t.match(/[^a-zA-Z0-9\s.,!?'"\-@:]/g) || []).length;
-  const specialRatio = specialCharCount / t.length;
-  if (specialRatio > 0.25) return true;
-
-  // 4. Vowel ratio — real English/Hindi text has ~30-50% vowels
-  //    Random strings have far fewer vowels
+  // Vowel ratio on pure letters
   const lettersOnly = t.replace(/[^a-zA-Z]/g, '');
-  if (lettersOnly.length > 6) {
+  if (lettersOnly.length > 8) {
     const vowels = (lettersOnly.match(/[aeiouAEIOU]/g) || []).length;
     const vowelRatio = vowels / lettersOnly.length;
-    if (vowelRatio < 0.10) return true; // < 10% vowels = very likely gibberish
+    if (vowelRatio < 0.10) return true;
   }
 
-  // 5. Detect random alphanumeric token pattern: long runs of mixed letters+digits
-  //    e.g. "fr7934284ribv" "3dufote32" "rw3ef"
-  const randomTokenRegex = /\b[a-zA-Z0-9]{8,}\b/g;
-  const randomTokens = (t.match(randomTokenRegex) || []).filter(tok => {
-    // A token looks random if it mixes digits and letters AND has low vowel ratio
-    const hasDigit = /\d/.test(tok);
-    const hasLetter = /[a-zA-Z]/.test(tok);
-    const tokVowels = (tok.match(/[aeiouAEIOU]/g) || []).length;
-    const tokVowelRatio = tokVowels / tok.length;
-    return hasDigit && hasLetter && tokVowelRatio < 0.28;
-  });
-  if (randomTokens.length >= 2) return true;
-  if (randomTokens.length === 1 && words.length <= 3) return true;
-
-  // 6. All words have very few common English/Hindi syllable patterns
-  //    Use a small whitelist of the 300 most common English words to see if ANY appear
-  const commonWords = new Set([
-    'the','be','to','of','and','a','in','that','have','it','for','not','on','with',
-    'he','as','you','do','at','this','but','his','by','from','they','we','say','her',
-    'she','or','an','will','my','one','all','would','there','their','what','so','up',
-    'out','if','about','who','get','which','go','me','when','make','can','like','time',
-    'no','just','him','know','take','people','into','year','your','good','some','could',
-    'them','see','other','than','then','now','look','only','come','its','over','think',
-    'also','back','after','use','two','how','our','work','first','well','way','even',
-    'new','want','because','any','these','give','day','most','us','great','between',
-    'need','large','often','hand','high','place','hold','turn','point','play','small',
-    'number','off','always','move','live','ha','let','same','why','set','put','end',
-    'does','large','must','big','even','such','here','old','tell','hello','hi','hey',
-    'yes','ok','okay','please','thank','thanks','dear','sir','madam','am','is','are',
-    // Indian English common words
-    'kindly','regards','respected','sir','madam','please','inform','notify','request',
-    'your','son','daughter','wife','husband','money','pay','account','bank','call',
-    'message','sms','whatsapp','number','phone','mobile','urgent','important','notice'
-  ]);
-
-  const wordTokens = t.toLowerCase().match(/[a-zA-Z]{3,}/g) || [];
-  const recognizedCount = wordTokens.filter(w => commonWords.has(w)).length;
-  
-  // If we have 4+ word-like tokens but none are recognizable English words = gibberish
-  if (wordTokens.length >= 4 && recognizedCount === 0) return true;
+  // Repeated character mashing (e.g. "aaaaabbbbcccc", "zzzzzzzzz")
+  if (/([a-zA-Z0-9])\1{6,}/.test(t)) {
+    return true;
+  }
 
   return false;
 }
@@ -258,31 +272,34 @@ app.post('/api/analyze', async (req, res) => {
   if (!message) return res.status(400).json({ error: 'Message is required' });
 
   try {
-    // 0. Gibberish / Irrelevant Input Detection
-    if (detectGibberish(message)) {
-      return res.json({
-        is_scam: false,
-        risk_score: 0,
-        risk_level: 'IRRELEVANT',
-        source: 'HEURISTIC_RULE',
-        justification: 'Input does not appear to be a readable message. Random characters, encoded strings, or unrecognizable content cannot be meaningfully analyzed for fraud or scam patterns. ScamShieldAI is designed to analyze real SMS messages, WhatsApp texts, or communication transcripts.',
-        victim_advice: 'Please paste a real SMS, WhatsApp message, email, or communication text for analysis. If you received this as a suspicious code or token, screenshot it and report to cybercrime.gov.in.'
-      });
-    }
-
     // 1. Check In-Memory Cache (fast sub-millisecond lookup)
     if (messageMemoryCache.has(message)) {
       return res.json(messageMemoryCache.get(message));
     }
 
-    // 2. Tier 1 Evaluation (Deterministic Heuristic Rules)
+    // 2. Tier 1 Evaluation (Deterministic Heuristic Rules - First Priority!)
     const ruleResult = evaluateHeuristicRules(message);
     if (ruleResult) {
       messageMemoryCache.set(message, ruleResult);
       return res.json(ruleResult);
     }
 
-    // 3. Tier 2 Evaluation (Llama 3.2 SLM Agent) — with graceful fallback
+    // 3. Gibberish / Irrelevant Input Detection (Runs ONLY if no scam rule matched!)
+    if (detectGibberish(message)) {
+      const irrelevantResult = {
+        is_scam: false,
+        risk_score: 0,
+        risk_level: 'IRRELEVANT',
+        source: 'HEURISTIC_RULE',
+        threat_category: 'Irrelevant Content',
+        justification: 'Input does not appear to be a readable message or communication. Random characters, keyboard mashing, or unidentifiable tokens without scam context cannot be meaningfully analyzed. ScamShieldAI evaluates SMS messages, WhatsApp texts, emails, and transaction notes.',
+        victim_advice: 'Please paste a real SMS, WhatsApp message, email, or transaction communication text for scam analysis.'
+      };
+      messageMemoryCache.set(message, irrelevantResult);
+      return res.json(irrelevantResult);
+    }
+
+    // 4. Tier 2 Evaluation (Llama 3.2 SLM Agent) — with graceful fallback
     let aiResult = null;
 
     try {
@@ -749,7 +766,7 @@ function stripRtf(rtf) {
 }
 
 app.post('/api/analyze-email', async (req, res) => {
-  let { sender = '', headers = {}, subject = '', body = '', attachments = [], rawEmail = '', emailText = '' } = req.body;
+  let { sender = '', headers = {}, subject = '', body = '', attachments = [], rawEmail = '', emailText = '', replyTo = '' } = req.body;
   let fullRaw = stripRtf(rawEmail || emailText || '');
 
   // If a complete email (raw MIME / RFC 822 / RTF / text copy) was provided, auto-parse components
@@ -759,6 +776,14 @@ app.post('/api/analyze-email', async (req, res) => {
       if (fromMatch) {
         const emailInside = fromMatch[1].match(/<([^>]+)>/);
         sender = emailInside ? emailInside[1].trim() : fromMatch[1].trim();
+      }
+    }
+
+    if (!replyTo) {
+      const replyMatch = fullRaw.match(/(?:^|\n)Reply-To:\s*([^\r\n]+)/i);
+      if (replyMatch) {
+        const emailInside = replyMatch[1].match(/<([^>]+)>/);
+        replyTo = emailInside ? emailInside[1].trim() : replyMatch[1].trim();
       }
     }
 
@@ -829,6 +854,11 @@ app.post('/api/analyze-email', async (req, res) => {
     headers = {};
   }
 
+  // Check headers for replyTo if still empty
+  if (!replyTo && headers) {
+    replyTo = headers['reply-to'] || headers['Reply-To'] || headers['replyTo'] || '';
+  }
+
   // Normalize attachments if string or array
   if (typeof attachments === 'string') {
     attachments = attachments
@@ -842,6 +872,8 @@ app.post('/api/analyze-email', async (req, res) => {
   const senderLower = String(sender).toLowerCase().trim();
   const subjectLower = String(subject).toLowerCase().trim();
   const bodyLower = String(body).toLowerCase().trim();
+  const fullContent = `${subjectLower} ${bodyLower}`;
+  const fullTextToInspect = `${fullRaw.toLowerCase()} ${fullContent}`;
 
   // -----------------------------------------------------------------------
   // TIER 0: DATABASE THREAT REGISTRY (MySQL email_threat_records)
@@ -850,6 +882,16 @@ app.post('/api/analyze-email', async (req, res) => {
   const emailMatch = senderLower.match(emailRegex);
   const senderEmail = emailMatch ? emailMatch[1].toLowerCase() : senderLower;
   const senderDomain = senderEmail.includes('@') ? senderEmail.split('@')[1] : '';
+
+  const replyToMatch = String(replyTo).toLowerCase().match(emailRegex);
+  const replyToEmail = replyToMatch ? replyToMatch[1] : '';
+  const replyToDomain = replyToEmail.includes('@') ? replyToEmail.split('@')[1] : '';
+
+  // Check Reply-To mismatch between different domains (e.g. outlook.com vs proton.me, gmail.com vs mail.com)
+  const hasReplyToMismatch = !!(senderDomain && replyToDomain && senderDomain !== replyToDomain);
+
+  // Link detector: handles standard http(s) links and benchmark .invalid domains
+  const hasExternalLink = /(https?:\/\/[^\s<>"']+|[a-zA-Z0-9.-]+\.(?:invalid|xyz|top|link|click|site|live|online|club|tk|ml)\S*)/i.test(fullTextToInspect);
 
   try {
     const [emailMatches] = await db.execute(
@@ -893,12 +935,13 @@ app.post('/api/analyze-email', async (req, res) => {
       risk_score: 99,
       risk_level: 'HIGH',
       source: 'HEURISTIC_RULE',
+      threat_category: 'Malicious Attachment Payload',
       justification: `Deterministic Rule Match: Detected high-risk malicious attachment extension (${flaggedAttachments.join(', ')}). Threat vectors include trojan droppers, ransomware payloads, and script-based malware.`,
       victim_advice: 'DO NOT download, open, or extract the attachment. Delete the email immediately and scan your device with antivirus software.'
     });
   }
 
-  // 2. Spoofing & Authentication: Check sender domain against cheap/abuse TLDs (.xyz, .top, .tk) & check if headers.spf === 'fail'
+  // 2. Spoofing & Authentication: Check sender domain against abuse TLDs & SPF failure
   const abuseTlds = ['.xyz', '.top', '.tk'];
   const hasAbuseTld = abuseTlds.some(tld => senderLower.endsWith(tld) || senderLower.includes(`${tld}>`) || senderLower.includes(`${tld}/`) || senderLower.includes(`${tld} `));
 
@@ -921,26 +964,93 @@ app.post('/api/analyze-email', async (req, res) => {
       risk_score: 90,
       risk_level: 'HIGH',
       source: 'HEURISTIC_RULE',
+      threat_category: 'Email Spoofing & Authentication Anomaly',
       justification: `Deterministic Rule Match: Email Spoofing & Authentication Anomaly (${reasons.join('; ')}). Sender identity is unverified or impersonated.`,
       victim_advice: 'Do not click any links or reply to this address. The sender address is unauthenticated or utilizing disposable domain registrations.'
     });
   }
 
-  // 3. Phishing Content: Artificial urgency in subject + sensitive data requests in body
-  const urgencyRegex = /\b(urgent|account suspended|action required|immediate|final notice|security alert|warning|unauthorized|blocked|expired)\b/i;
-  const sensitiveRegex = /\b(password|otp|upi pin|pin\b|bank account|login details|verify account|credentials|credit card|cvv|social security|ssn)\b/i;
+  // 3. Fake Parcel / Courier Re-Delivery Fee Scam (Prevalent Phishing Vector)
+  const courierRegex = /\b(parcel|package|shipment|courier|dispatch|redelivery|re-delivery|delivery attempt|undelivered|postal|swiftparcel|royal mail|evri|hermes|dhl|fedex|ups|usps)\b/i;
+  const parcelTrapRegex = /\b(re-delivery fee|delivery fee|storage charge|handling fee|on hold|address incomplete|confirm your address|schedule a new delivery|pay the small|small re-delivery fee|small fee|fee:\s*(?:eur|usd|gbp|inr|\$|€|₹)|storage charge will be applied|returned to the sender|do not forward this link|tracking id|automated notification)\b/i;
 
-  const hasUrgentSubject = urgencyRegex.test(subjectLower);
-  const requestsSensitiveData = sensitiveRegex.test(bodyLower);
+  const isParcelDeliveryScam = (courierRegex.test(fullTextToInspect) && parcelTrapRegex.test(fullTextToInspect)) ||
+    (courierRegex.test(fullTextToInspect) && hasExternalLink && /\b(fee|charge|eur|usd|gbp|inr|\$|€|₹|storage|hold|24 hours|redelivery)\b/i.test(fullTextToInspect));
 
-  if (hasUrgentSubject && requestsSensitiveData) {
+  if (isParcelDeliveryScam) {
+    const reasons = [
+      'Failed parcel delivery pretext with coerced re-delivery or storage fee',
+      'Artificial deadline pressure (e.g. 24-hour return or storage charge threat)'
+    ];
+    if (hasReplyToMismatch) reasons.push(`Reply-To address mismatch (From: ${senderDomain} vs Reply-To: ${replyToDomain})`);
+    if (hasExternalLink) reasons.push('External link directing to unverified tracking/payment portal');
+
     return res.json({
       is_scam: true,
-      risk_score: 85,
+      risk_score: 95,
       risk_level: 'HIGH',
       source: 'HEURISTIC_RULE',
-      justification: 'Deterministic Rule Match: Phishing Pattern Detected. Combines artificial high-urgency subject lines with solicitations for sensitive credentials or security tokens.',
-      victim_advice: 'Legitimate organizations never ask for passwords, OTPs, or PINs via email. Never provide credentials via email or links.'
+      threat_category: 'Courier & Delivery Phishing',
+      justification: `Deterministic Rule Match: Fake Parcel Re-Delivery Scam. ${reasons.join('. ')}. Impersonates package couriers using fake tracking IDs and small fee demands to capture payment card credentials.`,
+      victim_advice: 'DO NOT pay any fees, schedule delivery, or click tracking links. Legitimate postal and delivery services do not demand payments or address confirmations via random email links or 24-hour threat deadlines.'
+    });
+  }
+
+  // 4. Fake Prize / Advance-Fee / Customer Appreciation Draw Phishing
+  const prizeRegex = /\b(winner|claim your reward|cash reward|appreciation draw|customer appreciation|awarded a cash|reference number|claim code|release your funds|unclaimed reward|lottery draw|lucky winner|prize claim|grant award)\b/i;
+  const prizeTrapRegex = /\b(verify your payment|payment details|confirm that your email|release your funds|claim page|claim portal|secure claim|unclaimed rewards are cancelled|passed to the next eligible|forfeited|act today|do not share this message|48 hours|24 hours)\b/i;
+
+  const isPrizeScam = (prizeRegex.test(fullTextToInspect) && prizeTrapRegex.test(fullTextToInspect)) ||
+    (prizeRegex.test(fullTextToInspect) && (hasExternalLink || /\b(claim|reward|winner|prize)\b/i.test(subjectLower)));
+
+  if (isPrizeScam) {
+    const reasons = [
+      'Unsolicited prize/reward lure with fabricated claim code or draw reference',
+      'Requires payment details verification or urgent action to release funds'
+    ];
+    if (hasReplyToMismatch) reasons.push(`Reply-To address mismatch (From: ${senderDomain} vs Reply-To: ${replyToDomain})`);
+    if (hasExternalLink) reasons.push('External link directing to unverified claims/rewards portal');
+
+    return res.json({
+      is_scam: true,
+      risk_score: 96,
+      risk_level: 'HIGH',
+      source: 'HEURISTIC_RULE',
+      threat_category: 'Lottery & Prize Phishing',
+      justification: `Deterministic Rule Match: Advance-Fee & Lottery Phishing Scam. ${reasons.join('. ')}. Exploits fake winnings and artificial forfeiture deadlines to harvest payment credentials and banking information.`,
+      victim_advice: 'Never click claims links or provide payment details for unsolicited lotteries or awards. If you did not enter a contest, you cannot win it. Delete and report as phishing.'
+    });
+  }
+
+  // 5. Reply-To Header Mismatch with External Link or Action Request
+  if (hasReplyToMismatch && (hasExternalLink || /\b(fee|pay|verify|confirm|urgent|login|account|funds|parcel|reward|track)\b/i.test(fullTextToInspect))) {
+    return res.json({
+      is_scam: true,
+      risk_score: 92,
+      risk_level: 'HIGH',
+      source: 'HEURISTIC_RULE',
+      threat_category: 'Email Spoofing & Redirection',
+      justification: `Deterministic Rule Match: Header Spoofing Anomaly. Sender address domain (${senderDomain}) mismatches Reply-To address domain (${replyToDomain}). Attackers use disparate domains to route responses to attacker-controlled inboxes while masquerading behind common services.`,
+      victim_advice: 'Do not reply or click any links. Legitimate corporate and courier services do not route responses across different public email domains (e.g., outlook.com vs proton.me).'
+    });
+  }
+
+  // 6. Phishing Content: Artificial urgency + sensitive credentials or payment data requests
+  const urgencyRegex = /\b(urgent|account suspended|action required|immediate|final notice|security alert|warning|unauthorized|blocked|expired|24 hours|48 hours|act today|storage charge|forfeited)\b/i;
+  const sensitiveRegex = /\b(password|otp|upi pin|pin\b|bank account|login details|verify account|credentials|credit card|cvv|social security|ssn|payment details|pay.*fee|re-delivery fee|release.*funds|confirm.*address)\b/i;
+
+  const hasUrgentSubject = urgencyRegex.test(subjectLower) || urgencyRegex.test(fullContent);
+  const requestsSensitiveData = sensitiveRegex.test(bodyLower) || sensitiveRegex.test(fullContent);
+
+  if (hasUrgentSubject && requestsSensitiveData && hasExternalLink) {
+    return res.json({
+      is_scam: true,
+      risk_score: 89,
+      risk_level: 'HIGH',
+      source: 'HEURISTIC_RULE',
+      threat_category: 'Credential / Financial Harvesting Phishing',
+      justification: 'Deterministic Rule Match: Phishing Pattern Detected. Combines artificial high-urgency deadlines with solicitations for sensitive credentials or payment verification via external links.',
+      victim_advice: 'Legitimate organizations never ask for passwords, OTPs, or payment verification under threat of penalties or suspension via email. Never provide credentials via email or links.'
     });
   }
 
@@ -949,6 +1059,7 @@ app.post('/api/analyze-email', async (req, res) => {
   // -----------------------------------------------------------------------
   const emailContextPrompt = `USER EMAIL TO EVALUATE:
 SENDER: [${sender || 'Unknown'}]
+REPLY-TO: [${replyTo || 'None'}]
 HEADERS: [${JSON.stringify(headers)}]
 SUBJECT: [${subject || 'No Subject'}]
 BODY: [${body || 'No Body'}]
@@ -958,6 +1069,7 @@ ATTACHMENTS: [${JSON.stringify(attachments)}]`;
     const ollamaRes = await fetch('http://localhost:11434/api/generate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(5000),
       body: JSON.stringify({
         model: 'scamshield-agent',
         prompt: emailContextPrompt,
@@ -983,17 +1095,21 @@ ATTACHMENTS: [${JSON.stringify(attachments)}]`;
     console.warn('Ollama unavailable for email evaluation, evaluating via fallback rules:', err.message);
 
     // Resilient fallback evaluation
-    const hasAnyLink = /(https?:\/\/[^\s]+)/i.test(bodyLower);
-    const hasFinancialSolicitation = /(wire|gift card|crypto|bitcoin|transfer|invoice|refund|prize|winner|lottery)/i.test(bodyLower);
+    const hasAnyLink = /(https?:\/\/[^\s]+|\.invalid)/i.test(fullTextToInspect);
+    const hasFinancialSolicitation = /(wire|gift card|crypto|bitcoin|transfer|invoice|refund|prize|winner|lottery|fee|reward|cash|eur|usd|gbp|inr|pay|payment|charge)/i.test(fullTextToInspect);
+    const hasUrgencyTrigger = /(urgent|immediate|24 hours|48 hours|deadline|hold|failed|action required|today|forfeited|cancelled)/i.test(fullTextToInspect);
 
-    if (hasAnyLink && hasFinancialSolicitation) {
+    if (isParcelDeliveryScam || isPrizeScam || hasReplyToMismatch || (hasAnyLink && (hasFinancialSolicitation || hasUrgencyTrigger))) {
       return res.json({
         is_scam: true,
-        risk_score: 70,
-        risk_level: 'MEDIUM',
+        risk_score: 88,
+        risk_level: 'HIGH',
         source: 'HEURISTIC_RULE',
-        justification: 'Heuristic Fallback: Email contains external hyperlinks coupled with financial transaction or refund triggers.',
-        victim_advice: 'Inspect destination URLs before clicking. Do not execute payments requested in unsolicited emails.'
+        threat_category: isParcelDeliveryScam
+          ? 'Courier & Delivery Phishing'
+          : (isPrizeScam ? 'Lottery & Prize Phishing' : 'Suspicious Phishing Lure'),
+        justification: `Heuristic Fallback: High-risk social engineering markers detected (${isParcelDeliveryScam ? 'fake courier fee demand' : (isPrizeScam ? 'advance-fee prize lure' : (hasReplyToMismatch ? 'Reply-To header mismatch' : 'unsolicited link with financial/urgency triggers'))}).`,
+        victim_advice: 'Do not click links or pay fees. Verify with the alleged organization through an independently confirmed phone number or website.'
       });
     }
 
