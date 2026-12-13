@@ -8,7 +8,7 @@
  * 3. Verified static recovery playbooks for `immediate_steps` (never hallucinated).
  */
 
-import { generateGeminiJson } from './geminiFallback.js';
+import { routeAiJson } from './aiRouter.js';
 
 const DEFAULT_FOLLOWUPS = [
   'I lost money via UPI — what do I do first?',
@@ -558,34 +558,6 @@ Return ONLY valid JSON:
   ];
 }
 
-async function queryOllamaChat(modelName, messages) {
-  const ollamaHost = process.env.OLLAMA_HOST || 'http://localhost:11434';
-  const res = await fetch(`${ollamaHost}/api/chat`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    signal: AbortSignal.timeout(15000),
-    body: JSON.stringify({
-      model: modelName,
-      messages,
-      stream: false,
-      format: 'json',
-      options: {
-        temperature: 0.25,
-        top_p: 0.9
-      }
-    })
-  });
-
-  if (!res.ok) {
-    throw new Error(`Ollama (${modelName}) responded with status ${res.status}`);
-  }
-
-  const data = await res.json();
-  const rawContent = data?.message?.content || '';
-  const cleaned = rawContent.replace(/```json/gi, '').replace(/```/g, '').trim();
-  return JSON.parse(cleaned);
-}
-
 /**
  * Ensures explicit yes/no questions in the user prompt are answered directly in Sentence 1
  * even if an LLM opening starts too softly.
@@ -668,45 +640,24 @@ export async function generateRecoveryChatReply({ message, history = [], complet
   const route = routeRecoveryIncident(message);
   const playbook = getStaticPlaybook(route);
   const messages = buildDynamicOpeningPrompt(message, history, route, completedSteps);
-  const modelsToTry = ['scamshield-recovery-agent', 'llama3.2'];
 
-  for (const modelName of modelsToTry) {
-    try {
-      const parsed = await queryOllamaChat(modelName, messages);
-      const result = finalizeHybridResponse(
-        parsed,
-        message,
-        route,
-        playbook,
-        `HYBRID_OLLAMA_${modelName.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`
-      );
-      if (result) return result;
-    } catch (err) {
-      console.warn(`⚠️ Recovery AI (${modelName}) unavailable:`, err.message);
-    }
-  }
+  const routed = await routeAiJson({
+    ollamaModels: ['scamshield-recovery-agent', 'llama3.2'],
+    ollamaEndpoint: '/api/chat',
+    ollamaMessages: messages,
+    geminiSystemPrompt: messages[0]?.content || '',
+    geminiUserPrompt: String(message).slice(0, 2000),
+    geminiHistory: history,
+    temperature: 0.25
+  });
 
-  // Gemini cloud fallback when local Ollama is offline
-  if (process.env.GEMINI_API_KEY) {
-    try {
-      const systemMsg = messages[0]?.content || '';
-      const geminiParsed = await generateGeminiJson({
-        systemPrompt: systemMsg,
-        userPrompt: String(message).slice(0, 2000),
-        history,
-        temperature: 0.25
-      });
-      const result = finalizeHybridResponse(
-        geminiParsed,
-        message,
-        route,
-        playbook,
-        'HYBRID_GEMINI_FALLBACK'
-      );
-      if (result) return result;
-    } catch (geminiErr) {
-      console.warn('⚠️ Gemini cloud fallback unavailable for recovery chat:', geminiErr.message);
-    }
+  if (routed) {
+    const sourceLabel =
+      routed.provider === 'ollama'
+        ? `HYBRID_OLLAMA_${routed.model.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`
+        : 'HYBRID_GEMINI_FALLBACK';
+    const result = finalizeHybridResponse(routed.data, message, route, playbook, sourceLabel);
+    if (result) return result;
   }
 
   return buildFallbackRecoveryResponse(message);

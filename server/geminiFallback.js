@@ -4,10 +4,14 @@
  * Shared Gemini Cloud JSON fallback helper used when local Ollama is offline.
  */
 
+export function getCloudApiKey() {
+  return process.env.GEMINI_API_KEY || process.env.CLOUD_API_KEY || '';
+}
+
 export async function generateGeminiJson({ systemPrompt, userPrompt, history = [], temperature = 0.25 }) {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = getCloudApiKey();
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured');
+    throw new Error('GEMINI_API_KEY / CLOUD_API_KEY is not configured');
   }
 
   const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';

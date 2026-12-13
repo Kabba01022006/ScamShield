@@ -5,7 +5,8 @@ import cors from 'cors';
 import fetch from 'node-fetch';
 import rateLimit from 'express-rate-limit';
 import { generateRecoveryChatReply, extractComplaintDraftFromChat } from './recoveryAssistant.js';
-import { generateGeminiJson } from './geminiFallback.js';
+import { routeAiJson, checkOllamaHealth } from './aiRouter.js';
+import { getCloudApiKey } from './geminiFallback.js';
 import {
   ensureAuthSchema,
   registerUser,
@@ -308,16 +309,10 @@ app.post('/api/analyze', async (req, res) => {
       return res.json(irrelevantResult);
     }
 
-    // 4. Tier 2 Evaluation (Llama 3.2 SLM Agent) — with graceful fallback
+    // 4. Tier 2 Evaluation (Ollama via AI_MODE/OLLAMA_BASE_URL -> Gemini Fallback -> Heuristics)
     let aiResult = null;
 
-    try {
-      const ollamaRes = await fetch('http://localhost:11434/api/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: 'scamshield-agent',
-          prompt: `You are ScamShield AI, an intelligent cyber fraud and scam detection engine.
+    const smsPrompt = `You are ScamShield AI, an intelligent cyber fraud and scam detection engine.
 CLASSIFICATION RULES:
 1. SCAM (is_scam: true, risk_score: 85-100, risk_level: "HIGH"):
 - CRITICAL: Any message asking or instructing the user to "reply with your OTP", "send your OTP to WhatsApp/SMS", "provide the OTP just sent to your phone", or claiming "security alert / portal maintenance, verify with OTP". Legitimate companies (Amazon, Google, Banks) NEVER ask you to reply with an OTP!
@@ -333,34 +328,13 @@ CLASSIFICATION RULES:
 - Genuine personal check-ins with friends/family, meeting coordination, or benign communication.
 
 USER MESSAGE TO EVALUATE:
-"${message}"`,
-          stream: false,
-          format: 'json'
-        }),
-        // 10-second timeout so we don't hang if Ollama is down
-        signal: AbortSignal.timeout(10000)
-      });
+"${message}"`;
 
-      const data = await ollamaRes.json();
-      let cleanRaw = (data.response || '').replace(/```json/g, '').replace(/```/g, '').trim();
-      aiResult = JSON.parse(cleanRaw);
-
-      if (aiResult && typeof aiResult === 'object') {
-        aiResult.source = 'AI_ANALYSIS';
-        if (aiResult.risk_level) {
-          aiResult.risk_level = aiResult.risk_level.toUpperCase();
-        }
-      } else {
-        throw new Error('Invalid JSON from Ollama');
-      }
-    } catch (ollamaErr) {
-      // Ollama unavailable — try Gemini Cloud fallback first, then extended heuristic fallback
-      console.warn('⚠️ Ollama unavailable for SMS evaluation:', ollamaErr.message);
-
-      if (process.env.GEMINI_API_KEY) {
-        try {
-          const geminiSms = await generateGeminiJson({
-            systemPrompt: `You are ScamShield AI, an intelligent cyber fraud and scam detection engine.
+    const routedSms = await routeAiJson({
+      ollamaModels: ['scamshield-agent', 'llama3.2'],
+      ollamaEndpoint: '/api/generate',
+      ollamaPrompt: smsPrompt,
+      geminiSystemPrompt: `You are ScamShield AI, an intelligent cyber fraud and scam detection engine.
 Classify the user message strictly in JSON:
 {
   "is_scam": <boolean>,
@@ -370,24 +344,20 @@ Classify the user message strictly in JSON:
   "victim_advice": "<Actionable next steps or 'None'>"
 }
 Mark OTP-solicitation, digital arrest, task scams, KYC phishing, or fake investment/lottery messages as HIGH (85-100). Mark unrelated banter/profanity as IRRELEVANT (0). Mark legitimate informational/OTP-delivery-with-warning messages as SAFE (0-10).`,
-            userPrompt: `USER MESSAGE TO EVALUATE:\n"${message}"`,
-            temperature: 0.2
-          });
+      geminiUserPrompt: `USER MESSAGE TO EVALUATE:\n"${message}"`,
+      temperature: 0.2
+    });
 
-          if (geminiSms && typeof geminiSms === 'object' && geminiSms.risk_level) {
-            aiResult = {
-              ...geminiSms,
-              risk_level: String(geminiSms.risk_level).toUpperCase(),
-              source: 'GEMINI_CLOUD_FALLBACK'
-            };
-          }
-        } catch (geminiErr) {
-          console.warn('⚠️ Gemini SMS fallback unavailable:', geminiErr.message);
-        }
-      }
+    if (routedSms?.data && typeof routedSms.data === 'object' && routedSms.data.risk_level) {
+      aiResult = {
+        ...routedSms.data,
+        risk_level: String(routedSms.data.risk_level).toUpperCase(),
+        source: routedSms.provider === 'ollama' ? 'AI_ANALYSIS' : 'GEMINI_CLOUD_FALLBACK'
+      };
+    }
 
-      if (!aiResult) {
-        const lower = message.toLowerCase();
+    if (!aiResult) {
+      const lower = message.toLowerCase();
 
       // Bucket 1: Coercion / Threat / Fear patterns (standalone HIGH indicators)
       const coercionWords = [
@@ -470,7 +440,6 @@ Mark OTP-solicitation, digital arrest, task scams, KYC phishing, or fake investm
           };
         }
       }
-    }
     }
 
     // 4. In-Memory Cache (save valid responses)
@@ -1130,7 +1099,7 @@ app.post('/api/analyze-email', async (req, res) => {
   }
 
   // -----------------------------------------------------------------------
-  // TIER 2: LLM FALLBACK (Ollama Llama 3.2 SLM Agent)
+  // TIER 2: LLM ROUTER (Ollama via AI_MODE/OLLAMA_BASE_URL -> Gemini Fallback)
   // -----------------------------------------------------------------------
   const emailContextPrompt = `USER EMAIL TO EVALUATE:
 SENDER: [${sender || 'Unknown'}]
@@ -1140,39 +1109,11 @@ SUBJECT: [${subject || 'No Subject'}]
 BODY: [${body || 'No Body'}]
 ATTACHMENTS: [${JSON.stringify(attachments)}]`;
 
-  try {
-    const ollamaRes = await fetch('http://localhost:11434/api/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(5000),
-      body: JSON.stringify({
-        model: 'scamshield-agent',
-        prompt: emailContextPrompt,
-        stream: false,
-        format: 'json'
-      })
-    });
-
-    if (!ollamaRes.ok) {
-      throw new Error(`Ollama responded with status ${ollamaRes.status}`);
-    }
-
-    const data = await ollamaRes.json();
-    let cleanRaw = (data.response || '').replace(/```json/g, '').replace(/```/g, '').trim();
-    const aiResult = JSON.parse(cleanRaw);
-
-    return res.json({
-      ...aiResult,
-      source: 'AI_ANALYSIS'
-    });
-
-  } catch (err) {
-    console.warn('Ollama unavailable for email evaluation:', err.message);
-
-    if (process.env.GEMINI_API_KEY) {
-      try {
-        const geminiEmail = await generateGeminiJson({
-          systemPrompt: `You are ScamShield AI, a cybersecurity email phishing analyst.
+  const routedEmail = await routeAiJson({
+    ollamaModels: ['scamshield-agent', 'llama3.2'],
+    ollamaEndpoint: '/api/generate',
+    ollamaPrompt: emailContextPrompt,
+    geminiSystemPrompt: `You are ScamShield AI, a cybersecurity email phishing analyst.
 Evaluate the email and return strictly valid JSON:
 {
   "is_scam": <boolean>,
@@ -1182,23 +1123,19 @@ Evaluate the email and return strictly valid JSON:
   "justification": "<concise 1-2 sentence explanation>",
   "victim_advice": "<clear actionable advice>"
 }`,
-          userPrompt: emailContextPrompt,
-          temperature: 0.2
-        });
+    geminiUserPrompt: emailContextPrompt,
+    temperature: 0.2
+  });
 
-        if (geminiEmail && typeof geminiEmail === 'object' && geminiEmail.risk_level) {
-          return res.json({
-            ...geminiEmail,
-            risk_level: String(geminiEmail.risk_level).toUpperCase(),
-            source: 'GEMINI_CLOUD_FALLBACK'
-          });
-        }
-      } catch (geminiErr) {
-        console.warn('⚠️ Gemini email fallback unavailable:', geminiErr.message);
-      }
-    }
+  if (routedEmail?.data && typeof routedEmail.data === 'object' && routedEmail.data.risk_level) {
+    return res.json({
+      ...routedEmail.data,
+      risk_level: String(routedEmail.data.risk_level).toUpperCase(),
+      source: routedEmail.provider === 'ollama' ? 'AI_ANALYSIS' : 'GEMINI_CLOUD_FALLBACK'
+    });
+  }
 
-    // Resilient fallback evaluation
+  // Resilient fallback evaluation
     const hasAnyLink = /(https?:\/\/[^\s]+|\.invalid)/i.test(fullTextToInspect);
     const hasFinancialSolicitation = /(wire|gift card|crypto|bitcoin|transfer|invoice|refund|prize|winner|lottery|fee|reward|cash|eur|usd|gbp|inr|pay|payment|charge)/i.test(fullTextToInspect);
     const hasUrgencyTrigger = /(urgent|immediate|24 hours|48 hours|deadline|hold|failed|action required|today|forfeited|cancelled)/i.test(fullTextToInspect);
@@ -1225,7 +1162,6 @@ Evaluate the email and return strictly valid JSON:
       justification: 'Passed Tier 1 heuristic checks with no critical spoofing, malicious attachments, or credential harvesting patterns detected.',
       victim_advice: 'Standard communication markers detected. Always verify unexpected links and attachments independently.'
     });
-  }
 });
 
 // =========================================================================
@@ -1433,13 +1369,7 @@ app.get('/api/dashboard-intel', async (req, res) => {
     const totalPhoneReports = phoneRows.reduce((sum, r) => sum + (r.report_count || 1), 0);
     const totalEmailReports = emailRows.reduce((sum, r) => sum + (r.report_count || 1), 0);
 
-    let isOllamaReachable = false;
-    try {
-      const ollamaPing = await fetch('http://localhost:11434/api/tags', { timeout: 1500 });
-      isOllamaReachable = ollamaPing.ok;
-    } catch {
-      isOllamaReachable = false;
-    }
+    const isOllamaReachable = await checkOllamaHealth();
 
     res.json({
       success: true,
@@ -1457,7 +1387,7 @@ app.get('/api/dashboard-intel', async (req, res) => {
         tier1Heuristics: 'ACTIVE_SUB_MS',
         tier2AiModel: isOllamaReachable
           ? 'OLLAMA_LLAMA_3_2'
-          : (process.env.GEMINI_API_KEY ? 'GEMINI_CLOUD_FALLBACK' : 'HEURISTIC_FALLBACK'),
+          : (getCloudApiKey() ? 'GEMINI_CLOUD_FALLBACK' : 'HEURISTIC_FALLBACK'),
         autoIngestion: 'ENABLED'
       },
       categories: {
@@ -1474,4 +1404,8 @@ app.get('/api/dashboard-intel', async (req, res) => {
 });
 
 const PORT = process.env.PORT || 5001;
-app.listen(PORT, () => console.log(`🚀 Hybrid Threat Engine running on http://localhost:${PORT}`));
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => console.log(`🚀 Hybrid Threat Engine running on http://localhost:${PORT}`));
+}
+
+export default app;
