@@ -15,7 +15,12 @@ import { generateGeminiJson, getCloudApiKey } from './geminiFallback.js';
 export const OLLAMA_TIMEOUT_MS = 20000;
 
 export function sanitizeBaseUrl(url) {
-  return String(url || '').trim().replace(/\/+$/, '');
+  return String(url || '')
+    .trim()
+    .replace(/^[\[\(<"']+/, '')
+    .replace(/[\]\)>"']+$/, '')
+    .trim()
+    .replace(/\/+$/, '');
 }
 
 export function getAiConfig() {

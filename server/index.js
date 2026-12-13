@@ -16,6 +16,7 @@ import {
 import { ensureDbProgrammableObjects } from './dbObjects.js';
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json());
 app.use(cors());
 
@@ -23,6 +24,7 @@ app.use(cors());
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 5000,
+  validate: { forwardedHeader: false },
   message: { error: 'Too many requests. Please try again later.' }
 });
 app.use('/api/', limiter);
@@ -648,35 +650,44 @@ app.post('/api/analyze-phone', async (req, res) => {
     : (formattedCode ? formattedCode.slice(0, 10) : 'SHORTCODE');
 
   try {
-    // 1. Database Lookup: Query phone_threat_records
-    const [matchedRecords] = await db.execute(
-      'SELECT * FROM phone_threat_records WHERE phone_number = ? OR phone_number = ? OR phone_number = ? LIMIT 1',
-      [normalizedNumber, `+${digitsOnly}`, nationalDigits]
-    );
+    // 1. Database Lookup: Query phone_threat_records (non-fatal if DB is offline)
+    let existingRecord = null;
+    let updatedReportCount = null;
+    let dbAvailable = true;
 
-    const existingRecord = matchedRecords.length > 0 ? matchedRecords[0] : null;
-    let updatedReportCount = existingRecord ? (existingRecord.report_count || 0) + 1 : 1;
-
-    if (existingRecord) {
-      await db.execute(
-        'UPDATE phone_threat_records SET report_count = report_count + 1 WHERE id = ?',
-        [existingRecord.id]
+    try {
+      const [matchedRecords] = await db.execute(
+        'SELECT * FROM phone_threat_records WHERE phone_number = ? OR phone_number = ? OR phone_number = ? LIMIT 1',
+        [normalizedNumber, `+${digitsOnly}`, nationalDigits]
       );
 
-      if (existingRecord.is_scam) {
-        return res.json({
-          is_scam: true,
-          risk_score: 95,
-          risk_level: 'HIGH',
-          source: 'DATABASE_RECORD',
-          threat_category: existingRecord.threat_category,
-          report_count: updatedReportCount,
-          carrier: existingRecord.carrier,
-          country_code: existingRecord.country_code,
-          justification: `Database Threat Record Match: Flagged with ${updatedReportCount} community report(s) under threat category '${existingRecord.threat_category}'. Carrier: ${existingRecord.carrier || 'Unknown'}, Country: ${existingRecord.country_code || 'IN'}.`,
-          victim_advice: 'Do not answer or return calls from this number. Block the caller immediately and report to National Cyber Crime Portal (1930).'
-        });
+      existingRecord = matchedRecords.length > 0 ? matchedRecords[0] : null;
+      updatedReportCount = existingRecord ? (existingRecord.report_count || 0) + 1 : 1;
+
+      if (existingRecord) {
+        await db.execute(
+          'UPDATE phone_threat_records SET report_count = report_count + 1 WHERE id = ?',
+          [existingRecord.id]
+        );
+
+        if (existingRecord.is_scam) {
+          return res.json({
+            is_scam: true,
+            risk_score: 95,
+            risk_level: 'HIGH',
+            source: 'DATABASE_RECORD',
+            threat_category: existingRecord.threat_category,
+            report_count: updatedReportCount,
+            carrier: existingRecord.carrier,
+            country_code: existingRecord.country_code,
+            justification: `Database Threat Record Match: Flagged with ${updatedReportCount} community report(s) under threat category '${existingRecord.threat_category}'. Carrier: ${existingRecord.carrier || 'Unknown'}, Country: ${existingRecord.country_code || 'IN'}.`,
+            victim_advice: 'Do not answer or return calls from this number. Block the caller immediately and report to National Cyber Crime Portal (1930).'
+          });
+        }
       }
+    } catch (dbErr) {
+      dbAvailable = false;
+      console.warn('⚠️ phone_threat_records lookup unavailable, using Tier 1 heuristics:', dbErr.message);
     }
 
     // 2. Tier 1 Heuristics (Regex)
@@ -724,25 +735,29 @@ app.post('/api/analyze-phone', async (req, res) => {
       };
     }
 
-    if (!existingRecord) {
-      await db.execute(
-        `INSERT INTO phone_threat_records (phone_number, carrier, country_code, report_count, threat_category, is_scam)
-         VALUES (?, 'Unknown', ?, 1, ?, ?)
-         ON DUPLICATE KEY UPDATE report_count = report_count + 1`,
-        [normalizedNumber, dbCountryCode, heuristicResult.threat_category, heuristicResult.is_scam ? 1 : 0]
-      );
-      const [insertedRows] = await db.execute(
-        'SELECT report_count FROM phone_threat_records WHERE phone_number = ? LIMIT 1',
-        [normalizedNumber]
-      );
-      if (insertedRows.length > 0) {
-        updatedReportCount = insertedRows[0].report_count;
+    if (dbAvailable && !existingRecord) {
+      try {
+        await db.execute(
+          `INSERT INTO phone_threat_records (phone_number, carrier, country_code, report_count, threat_category, is_scam)
+           VALUES (?, 'Unknown', ?, 1, ?, ?)
+           ON DUPLICATE KEY UPDATE report_count = report_count + 1`,
+          [normalizedNumber, dbCountryCode, heuristicResult.threat_category, heuristicResult.is_scam ? 1 : 0]
+        );
+        const [insertedRows] = await db.execute(
+          'SELECT report_count FROM phone_threat_records WHERE phone_number = ? LIMIT 1',
+          [normalizedNumber]
+        );
+        if (insertedRows.length > 0) {
+          updatedReportCount = insertedRows[0].report_count;
+        }
+      } catch (insertErr) {
+        console.warn('⚠️ phone_threat_records insert skipped:', insertErr.message);
       }
     }
 
     return res.json({
       ...heuristicResult,
-      report_count: updatedReportCount
+      ...(updatedReportCount !== null ? { report_count: updatedReportCount } : {})
     });
 
   } catch (err) {
