@@ -4,7 +4,9 @@ import mysql from 'mysql2/promise';
 import cors from 'cors';
 import fetch from 'node-fetch';
 import rateLimit from 'express-rate-limit';
+import multer from 'multer';
 import { generateRecoveryChatReply, extractComplaintDraftFromChat } from './recoveryAssistant.js';
+import { parseUploadedReport, isSupportedReportFile } from './services/reportParser.js';
 import { routeAiJson, checkOllamaHealth } from './aiRouter.js';
 import { getCloudApiKey } from './geminiFallback.js';
 import {
@@ -1245,9 +1247,80 @@ app.post('/api/report', async (req, res) => {
 // =========================================================================
 // 3. POST-SCAM AI RECOVERY ASSISTANT ENDPOINT
 // =========================================================================
+const reportUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (!isSupportedReportFile(file.originalname)) {
+      return cb(new Error('Unsupported file type. Only .pdf, .json, .txt, and .md reports are allowed.'));
+    }
+    cb(null, true);
+  }
+});
+
+async function handleRecoveryUpload(req, res) {
+  reportUpload.single('report')(req, res, async (uploadErr) => {
+    if (uploadErr) {
+      return res.status(400).json({ error: uploadErr.message || 'Invalid report upload.' });
+    }
+
+    try {
+      const file = req.file;
+      if (!file) {
+        return res.status(400).json({ error: 'Please attach a report file (.pdf, .json, .txt, or .md).' });
+      }
+
+      const uploadedReport = await parseUploadedReport(file);
+      const rawMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+
+      let history = [];
+      if (typeof req.body?.history === 'string' && req.body.history.trim()) {
+        try {
+          history = JSON.parse(req.body.history);
+        } catch {
+          history = [];
+        }
+      } else if (Array.isArray(req.body?.history)) {
+        history = req.body.history;
+      }
+
+      let previousDossier = null;
+      const rawDossier = req.body?.case_dossier || req.body?.previousDossier;
+      if (typeof rawDossier === 'string' && rawDossier.trim()) {
+        try {
+          previousDossier = JSON.parse(rawDossier);
+        } catch {
+          previousDossier = null;
+        }
+      } else if (rawDossier && typeof rawDossier === 'object') {
+        previousDossier = rawDossier;
+      }
+
+      const reply = await generateRecoveryChatReply({
+        message: rawMessage,
+        history,
+        completedSteps: [],
+        previousDossier,
+        uploadedReport
+      });
+
+      return res.json({
+        ...reply,
+        uploaded_report: uploadedReport
+      });
+    } catch (err) {
+      console.error('❌ Recovery upload-report error:', err);
+      return res.status(400).json({ error: 'Failed to process uploaded report: ' + err.message });
+    }
+  });
+}
+
+app.post('/api/recovery/upload-report', handleRecoveryUpload);
+app.post('/api/recovery', handleRecoveryUpload);
+
 app.post('/api/recovery-chat', async (req, res) => {
   try {
-    const { message, history = [], completedSteps = [] } = req.body || {};
+    const { message, history = [], completedSteps = [], previousDossier = null } = req.body || {};
     if (typeof message !== 'string' || !message.trim()) {
       return res.status(400).json({ error: 'Please enter a message describing what happened.' });
     }
@@ -1255,13 +1328,58 @@ app.post('/api/recovery-chat', async (req, res) => {
     const reply = await generateRecoveryChatReply({
       message: message.trim(),
       history,
-      completedSteps
+      completedSteps,
+      previousDossier
     });
 
     return res.json(reply);
   } catch (err) {
     console.error('❌ Recovery chat error:', err);
     return res.status(500).json({ error: 'Recovery assistant failed: ' + err.message });
+  }
+});
+
+app.post('/api/recovery/save-case', async (req, res) => {
+  const { case_dossier = {}, summary = '', severity = 'critical', incident_type = 'Cyber Incident' } = req.body || {};
+  const dossierJson = JSON.stringify(case_dossier || {});
+  const cleanSummary = String(summary || '').slice(0, 2000);
+  const bankOrApp = case_dossier?.bank_or_app || null;
+  const amountLost = case_dossier?.amount_lost || null;
+
+  try {
+    await db.query(`
+      CREATE TABLE IF NOT EXISTS recovery_cases (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        incident_type VARCHAR(120) NOT NULL,
+        severity VARCHAR(32) NOT NULL,
+        bank_or_app VARCHAR(64) NULL,
+        amount_lost VARCHAR(64) NULL,
+        case_dossier JSON NOT NULL,
+        summary TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    const [result] = await db.query(
+      `INSERT INTO recovery_cases (incident_type, severity, bank_or_app, amount_lost, case_dossier, summary)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [String(incident_type).slice(0, 120), String(severity).slice(0, 32), bankOrApp, amountLost, dossierJson, cleanSummary]
+    );
+
+    return res.json({
+      success: true,
+      persisted: true,
+      case_id: result.insertId,
+      message: 'Incident dossier saved to recovery_cases log.'
+    });
+  } catch (err) {
+    console.warn('⚠️ recovery_cases DB save fallback (graceful):', err.message);
+    return res.json({
+      success: true,
+      persisted: false,
+      case_id: `LOCAL-${Date.now()}`,
+      message: 'Saved locally in session (MySQL unavailable).'
+    });
   }
 });
 

@@ -56,8 +56,9 @@ export async function callOllamaJson({
   model,
   prompt,
   messages,
-  temperature = 0.25,
-  timeoutMs = OLLAMA_TIMEOUT_MS
+  temperature = 0.2,
+  timeoutMs = OLLAMA_TIMEOUT_MS,
+  allowTextFallback = false
 }) {
   const config = getAiConfig();
   const cleanEndpoint = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
@@ -95,7 +96,14 @@ export async function callOllamaJson({
   const rawContent =
     cleanEndpoint === '/api/chat' ? data?.message?.content || '' : data?.response || '';
   const cleaned = rawContent.replace(/```json/gi, '').replace(/```/g, '').trim();
-  return JSON.parse(cleaned);
+  try {
+    return JSON.parse(cleaned);
+  } catch (parseErr) {
+    if (allowTextFallback && rawContent.trim()) {
+      return { _rawText: rawContent.trim() };
+    }
+    throw parseErr;
+  }
 }
 
 /**
@@ -110,14 +118,17 @@ export async function routeAiJson({
   geminiSystemPrompt,
   geminiUserPrompt,
   geminiHistory = [],
-  temperature = 0.25
+  temperature = 0.2,
+  preserveModelOrder = false,
+  allowTextFallback = false
 }) {
   const config = getAiConfig();
 
   if (shouldTryOllama(config)) {
-    const models = config.localModel
-      ? [config.localModel, ...ollamaModels.filter((m) => m !== config.localModel)]
-      : ollamaModels;
+    const models =
+      !preserveModelOrder && config.localModel
+        ? [config.localModel, ...ollamaModels.filter((m) => m !== config.localModel)]
+        : ollamaModels;
 
     for (const model of models) {
       try {
@@ -126,7 +137,8 @@ export async function routeAiJson({
           model,
           prompt: ollamaPrompt,
           messages: ollamaMessages,
-          temperature
+          temperature,
+          allowTextFallback
         });
         if (data && typeof data === 'object') {
           return { data, provider: 'ollama', model };
