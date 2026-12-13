@@ -383,7 +383,7 @@ export const ReportIncident = ({ onReportSuccess }) => {
 
   return (
     <div className="bg-white/95 dark:bg-[#080d1a]/95 border border-slate-200/90 dark:border-cyan-500/20 rounded-3xl p-6 sm:p-10 shadow-2xl backdrop-blur-xl space-y-8">
-      
+
       {/* Header Badge */}
       <div className="space-y-2 border-b border-slate-200 dark:border-white/10 pb-6">
         <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-cyan-500/10 border border-cyan-500/30 text-cyan-700 dark:text-[#00e5ff] text-xs font-bold font-mono tracking-wide">
@@ -446,11 +446,10 @@ export const ReportIncident = ({ onReportSuccess }) => {
               key={idx}
               type="button"
               onClick={() => handleAutofill(sample.data)}
-              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-all flex items-center gap-1.5 shadow-xs active:scale-95 cursor-pointer ${
-                formData.incident_title === sample.data.incident_title
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-all flex items-center gap-1.5 shadow-xs active:scale-95 cursor-pointer ${formData.incident_title === sample.data.incident_title
                   ? 'bg-cyan-500 text-white border-cyan-500 shadow-sm shadow-cyan-500/25'
                   : 'bg-white dark:bg-slate-800/80 hover:bg-cyan-50 dark:hover:bg-cyan-950/40 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-cyan-400'
-              }`}
+                }`}
             >
               <span>{sample.name}</span>
               <span className={`text-[10px] ${formData.incident_title === sample.data.incident_title ? 'text-white/80' : 'text-slate-400 dark:text-slate-500'}`}>
@@ -484,7 +483,7 @@ export const ReportIncident = ({ onReportSuccess }) => {
 
       {/* Controlled Form */}
       <form onSubmit={handleSubmit} className="space-y-8">
-        
+
         {/* SECTION 1: TOP-LEVEL REQUIRED INPUTS */}
         <div className="space-y-4">
           <div className="flex items-center gap-2 text-xs font-bold font-mono text-cyan-600 dark:text-[#00e5ff] uppercase tracking-wider">

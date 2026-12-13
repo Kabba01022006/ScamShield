@@ -18,6 +18,7 @@ export const useRecoveryStore = create(
       startedAt: null, // timestamp in ms when recovery was started
       completedSteps: [], // array of step IDs (numbers: 1..6)
       draft: null, // last complaint form values
+      chatMessages: [], // post-scam AI recovery chat messages
 
       // Actions
       startRecovery: () =>
@@ -54,6 +55,17 @@ export const useRecoveryStore = create(
       clearDraft: () =>
         set(() => ({
           draft: null,
+        })),
+
+      setChatMessages: (updater) =>
+        set((state) => ({
+          chatMessages:
+            typeof updater === 'function' ? updater(state.chatMessages) : updater,
+        })),
+
+      clearChatMessages: () =>
+        set(() => ({
+          chatMessages: [],
         })),
 
       resetRecovery: () =>

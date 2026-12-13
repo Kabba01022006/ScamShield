@@ -1,28 +1,22 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
-
-// This is a SIMULATED auth system — there is no real backend or password
-// checking here. We just remember "who is logged in" using localStorage so
-// it survives a page refresh.
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import { API_BASE_URL } from '../config';
 
 const AuthContext = createContext();
 const STORAGE_KEY = 'scamshield_user';
 
 export const AuthProvider = ({ children }) => {
-  // On first load, try to restore a previously "logged in" user from
-  // localStorage. If nothing is saved, currentUser starts as null.
   const [currentUser, setCurrentUser] = useState(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       return saved ? JSON.parse(saved) : null;
     } catch {
-      return null; // corrupted/blocked storage must never white-screen the app
+      return null;
     }
   });
 
-  // A short-lived message shown after login/signup/logout 
+  const [loginLogs, setLoginLogs] = useState([]);
   const [authNotification, setAuthNotification] = useState(null);
 
-  // Whenever currentUser changes, keep localStorage in sync.
   useEffect(() => {
     if (currentUser) {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(currentUser));
@@ -31,37 +25,64 @@ export const AuthProvider = ({ children }) => {
     }
   }, [currentUser]);
 
-  // Shared by login/signup: builds the fake user object and shows a message.
   const setUserAndNotify = (user, message, duration = 5000) => {
     setCurrentUser(user);
     setAuthNotification(message);
     setTimeout(() => setAuthNotification(null), duration);
   };
 
-  const login = ({ name, email }) => {
-    const user = {
-      name: name || email.split('@')[0], // fallback: use part before @ as name
-      email,
-      joinedDate: new Date().toISOString().split('T')[0],
-      role: 'Community Defender',
-    };
-    setUserAndNotify(user, `Welcome back, ${user.name}!`);
-    return user;
+  const fetchLoginLogs = useCallback(async (email) => {
+    const targetEmail = email || currentUser?.email;
+    if (!targetEmail) return [];
+    try {
+      const res = await fetch(
+        `${API_BASE_URL}/api/auth/login-logs?email=${encodeURIComponent(targetEmail)}&limit=15`
+      );
+      if (!res.ok) return [];
+      const data = await res.json();
+      const logs = Array.isArray(data.logs) ? data.logs : [];
+      setLoginLogs(logs);
+      return logs;
+    } catch {
+      return [];
+    }
+  }, [currentUser?.email]);
+
+  const login = async ({ email, password }) => {
+    const res = await fetch(`${API_BASE_URL}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Invalid email or password.');
+    }
+
+    setLoginLogs(Array.isArray(data.loginLogs) ? data.loginLogs : []);
+    setUserAndNotify(data.user, `Welcome back, ${data.user.name}!`);
+    return data.user;
   };
 
-  const signup = ({ name, email }) => {
-    const user = {
-      name,
-      email,
-      joinedDate: new Date().toISOString().split('T')[0],
-      role: 'Community Defender',
-    };
-    setUserAndNotify(user, `Account created! Welcome to ScamShieldAI, ${user.name}.`);
-    return user;
+  const signup = async ({ name, email, password }) => {
+    const res = await fetch(`${API_BASE_URL}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, email, password }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not create account.');
+    }
+
+    setLoginLogs(Array.isArray(data.loginLogs) ? data.loginLogs : []);
+    setUserAndNotify(data.user, `Account created! Welcome to ScamShieldAI, ${data.user.name}.`);
+    return data.user;
   };
 
   const logout = () => {
     setCurrentUser(null);
+    setLoginLogs([]);
     setAuthNotification('You have logged out successfully.');
     setTimeout(() => setAuthNotification(null), 4000);
   };
@@ -71,6 +92,8 @@ export const AuthProvider = ({ children }) => {
       value={{
         currentUser,
         isAuthenticated: !!currentUser,
+        loginLogs,
+        fetchLoginLogs,
         login,
         signup,
         logout,
@@ -83,7 +106,6 @@ export const AuthProvider = ({ children }) => {
   );
 };
 
-// Shortcut hook: components call useAuth() instead of useContext(AuthContext)
 export const useAuth = () => {
   const context = useContext(AuthContext);
   if (!context) {

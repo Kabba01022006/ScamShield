@@ -10,6 +10,7 @@ import {
   FileText,
   Clock,
   Sparkles,
+  Bot,
 } from 'lucide-react';
 import { useRecoveryStore } from '../../store/useRecoveryStore';
 
@@ -159,7 +160,7 @@ export const RecoverLayout = () => {
 
       {/* 3. Tab Navigation (NavLink) */}
       <nav aria-label="Recovery Steps Navigation" className="bg-white dark:bg-[#080d1a]/95 backdrop-blur-xl border border-slate-200/90 dark:border-cyan-500/20 rounded-2xl p-2.5 sm:p-3 shadow-sm">
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-3">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 sm:gap-3">
           
           {/* Tab 1: Step 1 Immediate Actions */}
           <NavLink
@@ -249,6 +250,53 @@ export const RecoverLayout = () => {
                     </div>
                     <p className="text-sm font-extrabold text-slate-950 dark:text-white">
                       Step 2: Complaint Draft Generator
+                    </p>
+                  </div>
+                </div>
+
+                {isActive && (
+                  <span className="hidden sm:inline-block text-[11px] font-bold px-2 py-0.5 rounded-md bg-cyan-500/20 text-cyan-800 dark:text-[#00e5ff] font-mono">
+                    Current
+                  </span>
+                )}
+              </>
+            )}
+          </NavLink>
+
+          {/* Tab 3: AI Recovery Expert */}
+          <NavLink
+            to="/recover/assistant"
+            className={({ isActive }) =>
+              `flex items-center justify-between p-3.5 sm:p-4 rounded-xl transition-all border ${
+                isActive
+                  ? 'bg-cyan-500/10 dark:bg-[#00e5ff]/10 border-cyan-500/50 dark:border-[#00e5ff]/50 text-cyan-900 dark:text-[#00e5ff] shadow-sm'
+                  : 'bg-slate-50/70 dark:bg-[#040711] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:border-slate-300 dark:hover:border-slate-700'
+              }`
+            }
+          >
+            {({ isActive }) => (
+              <>
+                <div className="flex items-center gap-3">
+                  <div
+                    className={`w-8 h-8 rounded-lg flex items-center justify-center font-black text-xs font-mono transition-colors ${
+                      isActive
+                        ? 'bg-gradient-to-br from-[#00e5ff] to-[#818cf8] text-black font-bold'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <Bot className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold font-display uppercase tracking-wider">
+                        AI Coach
+                      </span>
+                      <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                        Calm Support
+                      </span>
+                    </div>
+                    <p className="text-sm font-extrabold text-slate-950 dark:text-white">
+                      AI Recovery Expert Chat
                     </p>
                   </div>
                 </div>

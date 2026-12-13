@@ -4,6 +4,15 @@ import mysql from 'mysql2/promise';
 import cors from 'cors';
 import fetch from 'node-fetch';
 import rateLimit from 'express-rate-limit';
+import { generateRecoveryChatReply, extractComplaintDraftFromChat } from './recoveryAssistant.js';
+import { generateGeminiJson } from './geminiFallback.js';
+import {
+  ensureAuthSchema,
+  registerUser,
+  authenticateUser,
+  fetchUserLoginLogs
+} from './authService.js';
+import { ensureDbProgrammableObjects } from './dbObjects.js';
 
 const app = express();
 app.use(express.json());
@@ -345,10 +354,40 @@ USER MESSAGE TO EVALUATE:
         throw new Error('Invalid JSON from Ollama');
       }
     } catch (ollamaErr) {
-      // Ollama unavailable — apply extended heuristic fallback
-      console.warn('⚠️ Ollama unavailable for SMS evaluation, using extended heuristic fallback:', ollamaErr.message);
+      // Ollama unavailable — try Gemini Cloud fallback first, then extended heuristic fallback
+      console.warn('⚠️ Ollama unavailable for SMS evaluation:', ollamaErr.message);
 
-      const lower = message.toLowerCase();
+      if (process.env.GEMINI_API_KEY) {
+        try {
+          const geminiSms = await generateGeminiJson({
+            systemPrompt: `You are ScamShield AI, an intelligent cyber fraud and scam detection engine.
+Classify the user message strictly in JSON:
+{
+  "is_scam": <boolean>,
+  "risk_score": <number 0-100>,
+  "risk_level": "<SAFE, MEDIUM, HIGH, or IRRELEVANT>",
+  "justification": "<Single concise sentence explaining evaluation>",
+  "victim_advice": "<Actionable next steps or 'None'>"
+}
+Mark OTP-solicitation, digital arrest, task scams, KYC phishing, or fake investment/lottery messages as HIGH (85-100). Mark unrelated banter/profanity as IRRELEVANT (0). Mark legitimate informational/OTP-delivery-with-warning messages as SAFE (0-10).`,
+            userPrompt: `USER MESSAGE TO EVALUATE:\n"${message}"`,
+            temperature: 0.2
+          });
+
+          if (geminiSms && typeof geminiSms === 'object' && geminiSms.risk_level) {
+            aiResult = {
+              ...geminiSms,
+              risk_level: String(geminiSms.risk_level).toUpperCase(),
+              source: 'GEMINI_CLOUD_FALLBACK'
+            };
+          }
+        } catch (geminiErr) {
+          console.warn('⚠️ Gemini SMS fallback unavailable:', geminiErr.message);
+        }
+      }
+
+      if (!aiResult) {
+        const lower = message.toLowerCase();
 
       // Bucket 1: Coercion / Threat / Fear patterns (standalone HIGH indicators)
       const coercionWords = [
@@ -431,6 +470,7 @@ USER MESSAGE TO EVALUATE:
           };
         }
       }
+    }
     }
 
     // 4. In-Memory Cache (save valid responses)
@@ -540,6 +580,8 @@ async function ensureDatabaseSchema() {
     await db.execute('DROP TABLE IF EXISTS threat_cache');
 
     console.log('✅ Database verified: complaints, phone_threat_records & email_threat_records active');
+    await ensureAuthSchema(db);
+    await ensureDbProgrammableObjects(db);
   } catch (err) {
     console.error('⚠️ Database schema verification error:', err.message);
   }
@@ -628,8 +670,13 @@ app.post('/api/analyze-phone', async (req, res) => {
   const formattedCode = countryCode && countryCode !== 'SHORTCODE'
     ? (countryCode.startsWith('+') ? countryCode : `+${countryCode}`)
     : '';
-  const normalizedNumber = formattedCode ? `${formattedCode}${nationalDigits}` : nationalDigits;
+  const normalizedNumber = (formattedCode ? `${formattedCode}${nationalDigits}` : nationalDigits).slice(0, 20);
   const digitsOnly = normalizedNumber.replace(/\D/g, '');
+  const dbCountryCode = formattedCode === '+91'
+    ? 'IN'
+    : formattedCode === '+1'
+    ? 'US'
+    : (formattedCode ? formattedCode.slice(0, 10) : 'SHORTCODE');
 
   try {
     // 1. Database Lookup: Query phone_threat_records
@@ -638,20 +685,29 @@ app.post('/api/analyze-phone', async (req, res) => {
       [normalizedNumber, `+${digitsOnly}`, nationalDigits]
     );
 
-    if (matchedRecords.length > 0) {
-      const record = matchedRecords[0];
-      return res.json({
-        is_scam: true,
-        risk_score: 95,
-        risk_level: 'HIGH',
-        source: 'DATABASE_RECORD',
-        threat_category: record.threat_category,
-        report_count: record.report_count,
-        carrier: record.carrier,
-        country_code: record.country_code,
-        justification: `Database Threat Record Match: Flagged with ${record.report_count} community report(s) under threat category '${record.threat_category}'. Carrier: ${record.carrier || 'Unknown'}, Country: ${record.country_code || 'IN'}.`,
-        victim_advice: 'Do not answer or return calls from this number. Block the caller immediately and report to National Cyber Crime Portal (1930).'
-      });
+    const existingRecord = matchedRecords.length > 0 ? matchedRecords[0] : null;
+    let updatedReportCount = existingRecord ? (existingRecord.report_count || 0) + 1 : 1;
+
+    if (existingRecord) {
+      await db.execute(
+        'UPDATE phone_threat_records SET report_count = report_count + 1 WHERE id = ?',
+        [existingRecord.id]
+      );
+
+      if (existingRecord.is_scam) {
+        return res.json({
+          is_scam: true,
+          risk_score: 95,
+          risk_level: 'HIGH',
+          source: 'DATABASE_RECORD',
+          threat_category: existingRecord.threat_category,
+          report_count: updatedReportCount,
+          carrier: existingRecord.carrier,
+          country_code: existingRecord.country_code,
+          justification: `Database Threat Record Match: Flagged with ${updatedReportCount} community report(s) under threat category '${existingRecord.threat_category}'. Carrier: ${existingRecord.carrier || 'Unknown'}, Country: ${existingRecord.country_code || 'IN'}.`,
+          victim_advice: 'Do not answer or return calls from this number. Block the caller immediately and report to National Cyber Crime Portal (1930).'
+        });
+      }
     }
 
     // 2. Tier 1 Heuristics (Regex)
@@ -661,8 +717,14 @@ app.post('/api/analyze-phone', async (req, res) => {
                             /(0871|0906|0800|0844)/.test(nationalDigits) || 
                             /^44(871|906|800|844)/.test(digitsOnly);
 
+    // MEDIUM RISK (Score: 75): Unverified international/VoIP prefixes (outside +91, +1, +44)
+    const isTrustedCorridor = formattedCode === '+91' || 
+                              formattedCode === '+1' || 
+                              formattedCode === '+44';
+
+    let heuristicResult;
     if (isFiveDigit || isPremiumPrefix) {
-      return res.json({
+      heuristicResult = {
         is_scam: true,
         risk_score: 95,
         risk_level: 'HIGH',
@@ -670,16 +732,9 @@ app.post('/api/analyze-phone', async (req, res) => {
         threat_category: isFiveDigit ? '5_DIGIT_SHORTCODE' : 'PREMIUM_RATE_PREFIX',
         justification: 'Deterministic Rule Match: Detected high-risk UK/Global premium rate prefix (0871, 0906, 0800, 0844) or automated 5-digit shortcode.',
         victim_advice: 'Do not reply to shortcodes or return calls to premium rate numbers. Substantial unauthorized toll charges or subscription traps may apply.'
-      });
-    }
-
-    // MEDIUM RISK (Score: 75): Unverified international/VoIP prefixes (outside +91, +1, +44)
-    const isTrustedCorridor = formattedCode === '+91' || 
-                              formattedCode === '+1' || 
-                              formattedCode === '+44';
-
-    if (formattedCode && !isTrustedCorridor) {
-      return res.json({
+      };
+    } else if (formattedCode && !isTrustedCorridor) {
+      heuristicResult = {
         is_scam: false,
         risk_score: 75,
         risk_level: 'MEDIUM',
@@ -687,18 +742,38 @@ app.post('/api/analyze-phone', async (req, res) => {
         threat_category: 'UNVERIFIED_INTERNATIONAL_VOIP',
         justification: `Heuristic Flag: Inbound number uses an unverified international or VoIP carrier prefix (${formattedCode}) originating outside trusted domestic corridors (+91, +1, +44).`,
         victim_advice: 'Exercise caution with unverified international calls. Verify caller identity via official channels before sharing any sensitive data.'
-      });
+      };
+    } else {
+      heuristicResult = {
+        is_scam: false,
+        risk_score: 10,
+        risk_level: 'SAFE',
+        source: 'HEURISTIC_RULE',
+        threat_category: 'CLEAN_RECORD',
+        justification: `Standard telephone format (${formattedCode || '+91'} ${nationalDigits}) with valid digit length and no active threat complaints in database.`,
+        victim_advice: 'Standard communication number. However, always remain vigilant if an unexpected caller demands OTPs, UPI transfers, or urgent financial actions.'
+      };
     }
 
-    // SAFE (Score: 10): Standard numbers with no DB records
+    if (!existingRecord) {
+      await db.execute(
+        `INSERT INTO phone_threat_records (phone_number, carrier, country_code, report_count, threat_category, is_scam)
+         VALUES (?, 'Unknown', ?, 1, ?, ?)
+         ON DUPLICATE KEY UPDATE report_count = report_count + 1`,
+        [normalizedNumber, dbCountryCode, heuristicResult.threat_category, heuristicResult.is_scam ? 1 : 0]
+      );
+      const [insertedRows] = await db.execute(
+        'SELECT report_count FROM phone_threat_records WHERE phone_number = ? LIMIT 1',
+        [normalizedNumber]
+      );
+      if (insertedRows.length > 0) {
+        updatedReportCount = insertedRows[0].report_count;
+      }
+    }
+
     return res.json({
-      is_scam: false,
-      risk_score: 10,
-      risk_level: 'SAFE',
-      source: 'HEURISTIC_RULE',
-      threat_category: 'CLEAN_RECORD',
-      justification: `Standard telephone format (${formattedCode || '+91'} ${nationalDigits}) with valid digit length and no active threat complaints in database.`,
-      victim_advice: 'Standard communication number. However, always remain vigilant if an unexpected caller demands OTPs, UPI transfers, or urgent financial actions.'
+      ...heuristicResult,
+      report_count: updatedReportCount
     });
 
   } catch (err) {
@@ -1092,7 +1167,36 @@ ATTACHMENTS: [${JSON.stringify(attachments)}]`;
     });
 
   } catch (err) {
-    console.warn('Ollama unavailable for email evaluation, evaluating via fallback rules:', err.message);
+    console.warn('Ollama unavailable for email evaluation:', err.message);
+
+    if (process.env.GEMINI_API_KEY) {
+      try {
+        const geminiEmail = await generateGeminiJson({
+          systemPrompt: `You are ScamShield AI, a cybersecurity email phishing analyst.
+Evaluate the email and return strictly valid JSON:
+{
+  "is_scam": <boolean>,
+  "risk_score": <number 0-100>,
+  "risk_level": "<SAFE, MEDIUM, or HIGH>",
+  "threat_category": "<short category label>",
+  "justification": "<concise 1-2 sentence explanation>",
+  "victim_advice": "<clear actionable advice>"
+}`,
+          userPrompt: emailContextPrompt,
+          temperature: 0.2
+        });
+
+        if (geminiEmail && typeof geminiEmail === 'object' && geminiEmail.risk_level) {
+          return res.json({
+            ...geminiEmail,
+            risk_level: String(geminiEmail.risk_level).toUpperCase(),
+            source: 'GEMINI_CLOUD_FALLBACK'
+          });
+        }
+      } catch (geminiErr) {
+        console.warn('⚠️ Gemini email fallback unavailable:', geminiErr.message);
+      }
+    }
 
     // Resilient fallback evaluation
     const hasAnyLink = /(https?:\/\/[^\s]+|\.invalid)/i.test(fullTextToInspect);
@@ -1154,73 +1258,112 @@ app.post('/api/report', async (req, res) => {
       ? incident_details
       : JSON.stringify(incident_details || {});
 
-    // Insert the record into the complaints table with JSON column
-    const [result] = await db.execute(
-      'INSERT INTO complaints (email, phone_number, incident_details) VALUES (?, ?, ?)',
-      [trimmedEmail, trimmedPhone, detailsJson]
-    );
-
-    // Also auto-index reported phone into phone_threat_records
-    const cleanPhone = trimmedPhone.replace(/[\s\-\(\)\.]/g, '');
-    if (cleanPhone.length >= 7 && cleanPhone.length <= 15) {
-      const normalizedPhone = cleanPhone.startsWith('+') 
-        ? cleanPhone 
-        : (cleanPhone.length === 10 ? `+91${cleanPhone}` : `+${cleanPhone}`);
-      const countryCode = normalizedPhone.startsWith('+91') 
-        ? 'IN' 
-        : (normalizedPhone.startsWith('+1') ? 'US' : 'GLOBAL');
-      
-      const category = (incident_details && incident_details.scam_category) 
-        ? incident_details.scam_category 
-        : 'COMMUNITY_REPORTED_FRAUD';
-
-      try {
-        await db.execute(
-          `INSERT INTO phone_threat_records (phone_number, carrier, country_code, report_count, threat_category, is_scam)
-           VALUES (?, 'Community Complaint', ?, 1, ?, 1)
-           ON DUPLICATE KEY UPDATE report_count = report_count + 1, threat_category = VALUES(threat_category)`,
-          [normalizedPhone, countryCode, category]
-        );
-      } catch (e) {
-        console.warn('⚠️ Phone index warning:', e.message);
-      }
+    // File complaint atomically via stored procedure sp_file_complaint
+    // (Triggers trg_before_complaint_validate & trg_after_complaint_index_threats run inside transaction)
+    const conn = await db.getConnection();
+    let complaintId;
+    try {
+      await conn.query('CALL sp_file_complaint(?, ?, ?, @new_complaint_id)', [
+        trimmedEmail,
+        trimmedPhone,
+        detailsJson
+      ]);
+      const [[outRow]] = await conn.query('SELECT @new_complaint_id AS complaint_id');
+      complaintId = outRow?.complaint_id;
+    } finally {
+      conn.release();
     }
 
-    // Also auto-index reported email into email_threat_records
-    if (trimmedEmail.includes('@') && !trimmedEmail.includes(' ')) {
-      const domain = trimmedEmail.split('@')[1] || '';
-      const notes = (incident_details && incident_details.incident_title) 
-        ? incident_details.incident_title.slice(0, 255) 
-        : 'Citizen Incident Complaint';
-      const category = (incident_details && incident_details.scam_category) 
-        ? incident_details.scam_category 
-        : 'COMMUNITY_REPORTED_PHISHING';
-
-      try {
-        await db.execute(
-          `INSERT INTO email_threat_records (email_address, domain, threat_category, report_count, is_scam, notes)
-           VALUES (?, ?, ?, 1, 1, ?)
-           ON DUPLICATE KEY UPDATE report_count = report_count + 1, notes = VALUES(notes)`,
-          [trimmedEmail.toLowerCase(), domain, category, notes]
-        );
-      } catch (e) {
-        console.warn('⚠️ Email index warning:', e.message);
-      }
-    }
-
-    console.log(`📢 Citizen Fraud Complaint #${result.insertId} registered successfully in MySQL complaints table.`);
+    console.log(`📢 Citizen Fraud Complaint #${complaintId} registered via sp_file_complaint & triggers.`);
 
     return res.status(201).json({
       success: true,
-      message: 'Complaint submitted successfully and stored in complaints table.',
-      complaint_id: result.insertId,
-      email: trimmedEmail,
+      message: 'Complaint submitted successfully via stored procedure and auto-indexed via trigger.',
+      complaint_id: complaintId,
+      email: trimmedEmail.toLowerCase(),
       phone_number: trimmedPhone
     });
 
   } catch (err) {
     console.error('❌ Error processing incident report:', err);
-    return res.status(500).json({ error: 'Failed to record complaint in database: ' + err.message });
+    const status = err.sqlState === '45000' || err.errno === 1644 ? 400 : 500;
+    return res.status(status).json({ error: err.message || 'Failed to record complaint in database.' });
+  }
+});
+
+// =========================================================================
+// 3. POST-SCAM AI RECOVERY ASSISTANT ENDPOINT
+// =========================================================================
+app.post('/api/recovery-chat', async (req, res) => {
+  try {
+    const { message, history = [], completedSteps = [] } = req.body || {};
+    if (typeof message !== 'string' || !message.trim()) {
+      return res.status(400).json({ error: 'Please enter a message describing what happened.' });
+    }
+
+    const reply = await generateRecoveryChatReply({
+      message: message.trim(),
+      history,
+      completedSteps
+    });
+
+    return res.json(reply);
+  } catch (err) {
+    console.error('❌ Recovery chat error:', err);
+    return res.status(500).json({ error: 'Recovery assistant failed: ' + err.message });
+  }
+});
+
+app.post('/api/recovery-chat/extract-draft', (req, res) => {
+  try {
+    const { messages = [] } = req.body || {};
+    const draft = extractComplaintDraftFromChat(messages);
+    return res.json({ success: true, draft });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to extract complaint draft: ' + err.message });
+  }
+});
+
+// =========================================================================
+// 4. AUTHENTICATION & TRIGGER AUDIT LOG ENDPOINTS
+// =========================================================================
+app.post('/api/auth/signup', async (req, res) => {
+  try {
+    const { name, email, password } = req.body || {};
+    const result = await registerUser(db, { name, email, password });
+    return res.status(201).json({
+      success: true,
+      message: 'Account created and initial login recorded via MySQL trigger.',
+      ...result
+    });
+  } catch (err) {
+    const status = err.statusCode || 500;
+    return res.status(status).json({ error: err.message || 'Signup failed' });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+    const result = await authenticateUser(db, { email, password });
+    return res.json({
+      success: true,
+      message: 'Authenticated successfully. Login recorded in user_login_logs via trigger.',
+      ...result
+    });
+  } catch (err) {
+    const status = err.statusCode || 500;
+    return res.status(status).json({ error: err.message || 'Authentication failed' });
+  }
+});
+
+app.get('/api/auth/login-logs', async (req, res) => {
+  try {
+    const { email, limit } = req.query;
+    const logs = await fetchUserLoginLogs(db, email, limit);
+    return res.json({ success: true, logs });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to load login logs: ' + err.message });
   }
 });
 
@@ -1229,7 +1372,7 @@ app.post('/api/report', async (req, res) => {
 // =========================================================================
 app.get('/api/stats', async (req, res) => {
   try {
-    const [[phoneCount]] = await db.execute('SELECT COUNT(*) as cnt FROM phone_threat_records').catch(() => [[{ cnt: 5 }]]);
+    const [[phoneCount]] = await db.execute('SELECT COUNT(*) as cnt FROM phone_threat_records WHERE is_scam = 1').catch(() => [[{ cnt: 5 }]]);
     const [[emailCount]] = await db.execute('SELECT COUNT(*) as cnt FROM email_threat_records').catch(() => [[{ cnt: 7 }]]);
     
     const phones = phoneCount?.cnt || 0;
@@ -1256,21 +1399,31 @@ app.get('/api/stats', async (req, res) => {
   }
 });
 
+app.get('/api/soc-summary', async (req, res) => {
+  try {
+    const [rows] = await db.query('CALL sp_get_soc_summary()');
+    const summary = rows?.[0]?.[0] || {};
+    return res.json({ success: true, summary });
+  } catch (err) {
+    return res.status(500).json({ error: 'Failed to load SOC summary: ' + err.message });
+  }
+});
+
 // =========================================================================
 // DASHBOARD INTELLIGENCE ENDPOINT (Real-time Blacklist & Telemetry)
 // =========================================================================
 app.get('/api/dashboard-intel', async (req, res) => {
   try {
     const [phoneRows] = await db.execute(
-      'SELECT id, phone_number, carrier, country_code, report_count, threat_category, is_scam, created_at FROM phone_threat_records ORDER BY report_count DESC, id DESC LIMIT 50'
+      'SELECT id, phone_number, carrier, country_code, report_count, threat_category, is_scam, fn_get_risk_level(report_count, is_scam) AS severity_level, created_at FROM phone_threat_records WHERE is_scam = 1 ORDER BY report_count DESC, id DESC LIMIT 50'
     ).catch(() => [[]]);
 
     const [emailRows] = await db.execute(
-      'SELECT id, email_address, domain, threat_category, report_count, is_scam, notes, created_at FROM email_threat_records ORDER BY report_count DESC, id DESC LIMIT 50'
+      'SELECT id, email_address, domain, threat_category, report_count, is_scam, fn_get_risk_level(report_count, is_scam) AS severity_level, notes, created_at FROM email_threat_records ORDER BY report_count DESC, id DESC LIMIT 50'
     ).catch(() => [[]]);
 
     const [phoneCats] = await db.execute(
-      'SELECT threat_category, COUNT(*) as count, SUM(report_count) as total_reports FROM phone_threat_records GROUP BY threat_category'
+      'SELECT threat_category, COUNT(*) as count, SUM(report_count) as total_reports FROM phone_threat_records WHERE is_scam = 1 GROUP BY threat_category'
     ).catch(() => [[]]);
 
     const [emailCats] = await db.execute(
@@ -1302,7 +1455,9 @@ app.get('/api/dashboard-intel', async (req, res) => {
       telemetry: {
         database: 'ONLINE',
         tier1Heuristics: 'ACTIVE_SUB_MS',
-        tier2AiModel: isOllamaReachable ? 'OLLAMA_LLAMA_3_2' : 'GEMINI_CLOUD_FALLBACK',
+        tier2AiModel: isOllamaReachable
+          ? 'OLLAMA_LLAMA_3_2'
+          : (process.env.GEMINI_API_KEY ? 'GEMINI_CLOUD_FALLBACK' : 'HEURISTIC_FALLBACK'),
         autoIngestion: 'ENABLED'
       },
       categories: {

@@ -13,6 +13,7 @@ import {
   FileText,
   Clock,
   Sparkles,
+  Bot,
 } from 'lucide-react';
 import { useRecoveryStore } from '../../store/useRecoveryStore';
 import { RecoveryStepCard } from './RecoveryStepCard';
@@ -154,6 +155,30 @@ export const ImmediateActionsStep = () => {
           </Link>
         </div>
       )}
+
+      {/* Calm AI Recovery Expert Banner */}
+      <div className="bg-cyan-500/5 dark:bg-[#080d1a]/95 border border-cyan-500/25 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="p-2.5 rounded-xl bg-cyan-500/15 text-cyan-600 dark:text-[#00e5ff] shrink-0">
+            <Bot className="w-5 h-5" />
+          </div>
+          <div>
+            <p className="font-extrabold text-sm text-slate-900 dark:text-white">
+              Feeling overwhelmed or unsure which step applies to your scam?
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-300 font-medium">
+              Chat with our calm AI Cybersecurity Recovery Expert for tailored, strictly legal immediate steps and quick follow-ups.
+            </p>
+          </div>
+        </div>
+        <Link
+          to="/recover/assistant"
+          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-800 dark:text-[#00e5ff] border border-cyan-500/30 font-extrabold text-xs transition-all shrink-0"
+        >
+          <span>Chat with AI Expert</span>
+          <ArrowRight className="w-3.5 h-3.5" />
+        </Link>
+      </div>
 
       {/* The 6 Interactive Action Cards */}
       <div className="space-y-3">

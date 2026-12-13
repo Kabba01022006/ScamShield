@@ -19,6 +19,7 @@ import { NotFoundPage } from './pages/NotFoundPage';
 import { RecoverLayout } from './pages/recover/RecoverLayout';
 import { ImmediateActionsStep } from './pages/recover/ImmediateActionsStep';
 import { ComplaintDraftStep } from './pages/recover/ComplaintDraftStep';
+import { RecoveryAssistantStep } from './pages/recover/RecoveryAssistantStep';
 
 export default function App() {
   return (
@@ -51,6 +52,7 @@ export default function App() {
                   <Route path="/recover" element={<RecoverLayout />}>
                     <Route index element={<ImmediateActionsStep />} />
                     <Route path="complaint" element={<ComplaintDraftStep />} />
+                    <Route path="assistant" element={<RecoveryAssistantStep />} />
                   </Route>
 
                   <Route path="*" element={<NotFoundPage />} />

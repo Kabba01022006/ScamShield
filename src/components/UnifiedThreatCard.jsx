@@ -77,6 +77,13 @@ export const UnifiedThreatCard = ({
         classes: 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
       };
     }
+    if (source === 'GEMINI_CLOUD_FALLBACK') {
+      return {
+        label: 'Gemini Cloud AI Fallback',
+        icon: Cpu,
+        classes: 'bg-purple-500/10 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800'
+      };
+    }
     if (source === 'AI_ANALYSIS') {
       return {
         label: 'Ollama Llama 3.2 SLM Agent',
@@ -290,9 +297,15 @@ Timestamp: ${new Date().toISOString()}`;
                 )}
 
                 {result.report_count !== undefined && (
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300 font-semibold text-[11px]">
+                  <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md font-semibold text-[11px] ${
+                    result.is_scam
+                      ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300'
+                      : level === 'MEDIUM'
+                      ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300'
+                      : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}>
                     <ShieldAlert className="w-3 h-3" />
-                    {result.report_count} Community Reports
+                    {result.report_count} {result.report_count === 1 ? 'Community Report' : 'Community Reports'}
                   </span>
                 )}
 
