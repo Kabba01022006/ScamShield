@@ -1288,7 +1288,7 @@ function buildDynamicOpeningFallback(message, route) {
  * Evaluates deterministic safety, legal compliance, and scope guardrails
  * before routing or calling the LLM.
  */
-export function evaluateRecoveryGuardrails(message, history = []) {
+export function evaluateRecoveryGuardrails(message, history = [], uploadedReport = null) {
   const trimmed = String(message || '').trim();
 
   if (!trimmed) {
@@ -1392,7 +1392,7 @@ export function evaluateRecoveryGuardrails(message, history = []) {
   const isExplicitOffTopic = OFF_TOPIC_PATTERNS.some((re) => re.test(trimmed));
   const hasContext = hasRecentRecoveryContext(history);
 
-  if (!isClearlyInScope && (isExplicitOffTopic || (!hasContext && trimmed.split(/\s+/).length >= 3))) {
+  if (!uploadedReport && !isClearlyInScope && (isExplicitOffTopic || (!hasContext && trimmed.split(/\s+/).length >= 3))) {
     const isTechTroubleshoot = /\b(macbook|laptop|fan|chrome|ram|memory|battery|cpu|windows|mac)\b/i.test(
       trimmed
     );
@@ -1954,7 +1954,7 @@ export async function generateRecoveryChatReply({
       ? `Uploaded ${uploadedReport.report_source || 'ScamShield Report'} (${uploadedReport.threat_category}, Risk: ${uploadedReport.risk_score}). Analyzed content: ${uploadedReport.analyzed_content}. Suspect indicators: ${(uploadedReport.suspect_identifiers || []).join(', ')}. Please tell me what to do and how to do it.`
       : '');
 
-  const guardrail = evaluateRecoveryGuardrails(effectiveMessage, history);
+  const guardrail = evaluateRecoveryGuardrails(effectiveMessage, history, uploadedReport);
   if (guardrail.blocked) {
     return guardrail.response;
   }

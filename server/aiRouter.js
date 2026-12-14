@@ -13,6 +13,7 @@
 import { generateGeminiJson, getCloudApiKey } from './geminiFallback.js';
 
 export const OLLAMA_TIMEOUT_MS = 20000;
+export const VERCEL_OLLAMA_TIMEOUT_MS = 3500;
 
 export function sanitizeBaseUrl(url) {
   return String(url || '')
@@ -130,6 +131,9 @@ export async function routeAiJson({
       !preserveModelOrder && config.localModel
         ? [config.localModel, ...ollamaModels.filter((m) => m !== config.localModel)]
         : ollamaModels;
+    const effectiveTimeoutMs = config.isVercel
+      ? Math.min(timeoutMs, VERCEL_OLLAMA_TIMEOUT_MS)
+      : timeoutMs;
 
     for (const model of models) {
       try {
@@ -139,7 +143,7 @@ export async function routeAiJson({
           prompt: ollamaPrompt,
           messages: ollamaMessages,
           temperature,
-          timeoutMs,
+          timeoutMs: effectiveTimeoutMs,
           allowTextFallback
         });
         if (data && typeof data === 'object') {
@@ -147,6 +151,11 @@ export async function routeAiJson({
         }
       } catch (err) {
         console.warn(`⚠️ Ollama (${model}) unavailable at ${config.ollamaBaseUrl}:`, err.message);
+        // Only try the next model if this specific model wasn't found (HTTP 404);
+        // on timeout / network / tunnel 502/503/530 errors, fail fast to Gemini/fallback.
+        if (!/HTTP 404\b/.test(err.message)) {
+          break;
+        }
       }
     }
   }
