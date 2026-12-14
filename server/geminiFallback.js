@@ -14,8 +14,11 @@ export async function generateGeminiJson({ systemPrompt, userPrompt, history = [
     throw new Error('GEMINI_API_KEY / CLOUD_API_KEY is not configured');
   }
 
-  const model = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const primaryModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const candidateModels = [primaryModel, 'gemini-2.5-flash-lite', 'gemini-2.5-flash'].filter(
+    (m, idx, arr) => m && arr.indexOf(m) === idx
+  );
+  const timeoutMs = process.env.VERCEL ? 8500 : 20000;
 
   const contents = [];
   if (Array.isArray(history)) {
@@ -47,23 +50,33 @@ export async function generateGeminiJson({ systemPrompt, userPrompt, history = [
     };
   }
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
-    signal: AbortSignal.timeout(20000),
-    body: JSON.stringify(payload)
-  });
+  let lastErr = null;
+  for (const model of candidateModels) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify(payload)
+    });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Gemini API returned ${res.status}: ${errText.slice(0, 180)}`);
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      lastErr = new Error(`Gemini API (${model}) returned ${res.status}: ${errText.slice(0, 180)}`);
+      if (res.status === 404 || res.status === 400) {
+        continue;
+      }
+      throw lastErr;
+    }
+
+    const data = await res.json();
+    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+    const cleaned = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+    return JSON.parse(cleaned);
   }
 
-  const data = await res.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-  const cleaned = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
-  return JSON.parse(cleaned);
+  throw lastErr || new Error('Gemini API call failed');
 }

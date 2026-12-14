@@ -2,12 +2,11 @@ import 'dotenv/config';
 import express from 'express';
 import mysql from 'mysql2/promise';
 import cors from 'cors';
-import fetch from 'node-fetch';
 import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import { generateRecoveryChatReply, extractComplaintDraftFromChat } from './recoveryAssistant.js';
 import { parseUploadedReport, isSupportedReportFile } from './services/reportParser.js';
-import { routeAiJson, checkOllamaHealth } from './aiRouter.js';
+import { routeAiJson, checkOllamaHealth, getAiConfig, shouldTryOllama } from './aiRouter.js';
 import { getCloudApiKey } from './geminiFallback.js';
 import {
   ensureAuthSchema,
@@ -33,9 +32,15 @@ app.use('/api/', limiter);
 
 const MYSQL_PASSWORD = process.env.DB_PASSWORD || 'Sanchit@garg18';
 const messageMemoryCache = new Map();
+const isVercel = Boolean(process.env.VERCEL);
+const hasRemoteDbConfig = Boolean(
+  process.env.DATABASE_URL ||
+    (process.env.DB_HOST && process.env.DB_HOST !== 'localhost' && process.env.DB_HOST !== '127.0.0.1')
+);
+const canUseDatabase = !isVercel || hasRemoteDbConfig;
 
 const dbConfig = process.env.DATABASE_URL
-  ? { uri: process.env.DATABASE_URL, waitForConnections: true, connectionLimit: 10, queueLimit: 0 }
+  ? { uri: process.env.DATABASE_URL, waitForConnections: true, connectionLimit: 10, queueLimit: 0, connectTimeout: 3000 }
   : {
       host: process.env.DB_HOST || 'localhost',
       user: process.env.DB_USER || 'root',
@@ -44,10 +49,29 @@ const dbConfig = process.env.DATABASE_URL
       port: process.env.DB_PORT ? Number(process.env.DB_PORT) : 3306,
       waitForConnections: true,
       connectionLimit: 10,
-      queueLimit: 0
+      queueLimit: 0,
+      connectTimeout: 3000
     };
 
-const db = mysql.createPool(dbConfig);
+const db = canUseDatabase ? mysql.createPool(dbConfig) : null;
+
+const SEEDED_PHONE_THREATS = [
+  { phone_number: '+919876543210', carrier: 'BSNL Telecommunications', country_code: 'IN', report_count: 67, threat_category: 'UTILITY_BILL_FRAUD', is_scam: 1 },
+  { phone_number: '+919821450192', carrier: 'Bharti Airtel', country_code: 'IN', report_count: 142, threat_category: 'DIGITAL_ARREST_EXTORTION', is_scam: 1 },
+  { phone_number: '+919108237194', carrier: 'Reliance Jio', country_code: 'IN', report_count: 84, threat_category: 'TELEGRAM_PART_TIME_JOB', is_scam: 1 },
+  { phone_number: '+919820184729', carrier: 'Vodafone Idea', country_code: 'IN', report_count: 110, threat_category: 'FAKE_INVESTMENT_APP', is_scam: 1 },
+  { phone_number: '+919443219876', carrier: 'Bharti Airtel', country_code: 'IN', report_count: 49, threat_category: 'KYC_BANK_SUSPENSION', is_scam: 1 }
+];
+
+const SEEDED_EMAIL_THREATS = [
+  { email_address: 'security@chase-alert.xyz', domain: 'chase-alert.xyz', threat_category: 'BANK_IMPERSONATION', report_count: 142, is_scam: 1, notes: 'Impersonating Chase Bank fraud unit requesting account login' },
+  { email_address: 'support@paypal-security-update.com', domain: 'paypal-security-update.com', threat_category: 'PAYPAL_PHISHING', report_count: 98, is_scam: 1, notes: 'Fake PayPal billing notice with malicious cancellation link' },
+  { email_address: 'admin@bankofamerica-verify.top', domain: 'bankofamerica-verify.top', threat_category: 'CREDENTIAL_HARVESTING', report_count: 64, is_scam: 1, notes: 'Fake online banking lock alert collecting credentials' },
+  { email_address: 'service@netflix-billing-renew.site', domain: 'netflix-billing-renew.site', threat_category: 'SUBSCRIPTION_FRAUD', report_count: 89, is_scam: 1, notes: 'Fake Netflix account suspension phishing for credit card' },
+  { email_address: 'refund@incometax-gov-india.tk', domain: 'incometax-gov-india.tk', threat_category: 'TAX_REFUND_FRAUD', report_count: 175, is_scam: 1, notes: 'Fake Income Tax Department of India refund notice' },
+  { email_address: 'lottery@uk-international-draw.com', domain: 'uk-international-draw.com', threat_category: 'LOTTERY_SCAM', report_count: 53, is_scam: 1, notes: 'Advance fee lottery scam claiming recipient won prize' },
+  { email_address: 'ceo.urgent.wire@executive-notice.com', domain: 'executive-notice.com', threat_category: 'BUSINESS_EMAIL_COMPROMISE', report_count: 38, is_scam: 1, notes: 'Executive impersonation demanding urgent wire transfer' }
+];
 
 // =========================================================================
 // TIER 1: DETERMINISTIC SMS SPAM & PHISHING REGEX PATTERNS (Sub-millisecond)
@@ -559,7 +583,27 @@ async function ensureDatabaseSchema() {
     console.error('⚠️ Database schema verification error:', err.message);
   }
 }
-ensureDatabaseSchema();
+if (db) {
+  ensureDatabaseSchema();
+} else {
+  console.log('ℹ️ Running in serverless mode without remote MySQL config; using built-in threat seed & AI fallback.');
+}
+
+app.get('/api/health', (req, res) => {
+  const aiConfig = getAiConfig();
+  res.json({
+    status: 'ok',
+    vercel: isVercel,
+    dbConfigured: Boolean(db),
+    ai: {
+      aiMode: aiConfig.aiMode,
+      willTryOllama: shouldTryOllama(aiConfig),
+      hasPublicTunnel: aiConfig.isPublicHttpsTunnel,
+      hasCloudKey: aiConfig.hasCloudKey,
+      geminiModel: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'
+    }
+  });
+});
 
 // =========================================================================
 // 2A. PHONE VERIFICATION ENDPOINT
@@ -658,6 +702,7 @@ app.post('/api/analyze-phone', async (req, res) => {
     let dbAvailable = true;
 
     try {
+      if (!db) throw new Error('Database not configured');
       const [matchedRecords] = await db.execute(
         'SELECT * FROM phone_threat_records WHERE phone_number = ? OR phone_number = ? OR phone_number = ? LIMIT 1',
         [normalizedNumber, `+${digitsOnly}`, nationalDigits]
@@ -689,7 +734,24 @@ app.post('/api/analyze-phone', async (req, res) => {
       }
     } catch (dbErr) {
       dbAvailable = false;
-      console.warn('⚠️ phone_threat_records lookup unavailable, using Tier 1 heuristics:', dbErr.message);
+      console.warn('⚠️ phone_threat_records lookup unavailable, using seed/Tier 1 heuristics:', dbErr.message);
+      const seedMatch = SEEDED_PHONE_THREATS.find(
+        (p) => p.phone_number === normalizedNumber || p.phone_number === `+${digitsOnly}` || p.phone_number.endsWith(nationalDigits)
+      );
+      if (seedMatch) {
+        return res.json({
+          is_scam: true,
+          risk_score: 95,
+          risk_level: 'HIGH',
+          source: 'DATABASE_RECORD',
+          threat_category: seedMatch.threat_category,
+          report_count: seedMatch.report_count,
+          carrier: seedMatch.carrier,
+          country_code: seedMatch.country_code,
+          justification: `Threat Registry Match: Flagged with ${seedMatch.report_count} community report(s) under threat category '${seedMatch.threat_category}'. Carrier: ${seedMatch.carrier}, Country: ${seedMatch.country_code}.`,
+          victim_advice: 'Do not answer or return calls from this number. Block the caller immediately and report to National Cyber Crime Portal (1930).'
+        });
+      }
     }
 
     // 2. Tier 1 Heuristics (Regex)
@@ -955,25 +1017,45 @@ app.post('/api/analyze-email', async (req, res) => {
   const hasExternalLink = /(https?:\/\/[^\s<>"']+|[a-zA-Z0-9.-]+\.(?:invalid|xyz|top|link|click|site|live|online|club|tk|ml)\S*)/i.test(fullTextToInspect);
 
   try {
-    const [emailMatches] = await db.execute(
-      'SELECT * FROM email_threat_records WHERE email_address = ? OR (domain != "" AND domain = ?) LIMIT 1',
-      [senderEmail, senderDomain]
-    );
+    if (db) {
+      const [emailMatches] = await db.execute(
+        'SELECT * FROM email_threat_records WHERE email_address = ? OR (domain != "" AND domain = ?) LIMIT 1',
+        [senderEmail, senderDomain]
+      );
 
-    if (emailMatches.length > 0) {
-      const match = emailMatches[0];
-      return res.json({
-        is_scam: true,
-        risk_score: 98,
-        risk_level: 'HIGH',
-        source: 'DATABASE_RECORD',
-        threat_category: match.threat_category,
-        report_count: match.report_count,
-        carrier: match.domain || 'Known Malicious Domain',
-        country_code: 'GLOBAL',
-        justification: `Database Threat Record Match: Sender address (${match.email_address}) or domain (${match.domain}) is registered in the ScamShield community fraud registry with ${match.report_count} incident reports. Flagged Category: ${match.threat_category}.`,
-        victim_advice: 'DO NOT reply, click any links, or download attachments. Block and mark this sender address as phishing in your email provider.'
-      });
+      if (emailMatches.length > 0) {
+        const match = emailMatches[0];
+        return res.json({
+          is_scam: true,
+          risk_score: 98,
+          risk_level: 'HIGH',
+          source: 'DATABASE_RECORD',
+          threat_category: match.threat_category,
+          report_count: match.report_count,
+          carrier: match.domain || 'Known Malicious Domain',
+          country_code: 'GLOBAL',
+          justification: `Database Threat Record Match: Sender address (${match.email_address}) or domain (${match.domain}) is registered in the ScamShield community fraud registry with ${match.report_count} incident reports. Flagged Category: ${match.threat_category}.`,
+          victim_advice: 'DO NOT reply, click any links, or download attachments. Block and mark this sender address as phishing in your email provider.'
+        });
+      }
+    } else {
+      const seedMatch = SEEDED_EMAIL_THREATS.find(
+        (e) => e.email_address === senderEmail || (senderDomain && e.domain === senderDomain)
+      );
+      if (seedMatch) {
+        return res.json({
+          is_scam: true,
+          risk_score: 98,
+          risk_level: 'HIGH',
+          source: 'DATABASE_RECORD',
+          threat_category: seedMatch.threat_category,
+          report_count: seedMatch.report_count,
+          carrier: seedMatch.domain || 'Known Malicious Domain',
+          country_code: 'GLOBAL',
+          justification: `Threat Registry Match: Sender address (${seedMatch.email_address}) or domain (${seedMatch.domain}) is registered in the ScamShield community fraud registry with ${seedMatch.report_count} incident reports. Flagged Category: ${seedMatch.threat_category}.`,
+          victim_advice: 'DO NOT reply, click any links, or download attachments. Block and mark this sender address as phishing in your email provider.'
+        });
+      }
     }
   } catch (dbErr) {
     console.warn('⚠️ email_threat_records lookup error:', dbErr.message);
@@ -1206,6 +1288,12 @@ app.post('/api/report', async (req, res) => {
     const trimmedEmail = email.trim();
     const trimmedPhone = phone_number.trim();
 
+    if (!db) {
+      return res.status(503).json({
+        error: 'MySQL database is not configured on this Vercel deployment. Set DATABASE_URL or DB_HOST in Vercel Environment Variables to store citizen complaints.'
+      });
+    }
+
     // Ensure incident_details is stringified for the SQL parameterized query
     const detailsJson = typeof incident_details === 'string'
       ? incident_details
@@ -1346,6 +1434,15 @@ app.post('/api/recovery/save-case', async (req, res) => {
   const bankOrApp = case_dossier?.bank_or_app || null;
   const amountLost = case_dossier?.amount_lost || null;
 
+  if (!db) {
+    return res.json({
+      success: true,
+      persisted: false,
+      case_id: `LOCAL-${Date.now()}`,
+      message: 'Saved locally in session (MySQL not configured).'
+    });
+  }
+
   try {
     await db.query(`
       CREATE TABLE IF NOT EXISTS recovery_cases (
@@ -1398,6 +1495,9 @@ app.post('/api/recovery-chat/extract-draft', (req, res) => {
 // =========================================================================
 app.post('/api/auth/signup', async (req, res) => {
   try {
+    if (!db) {
+      return res.status(503).json({ error: 'MySQL database is not configured on this deployment.' });
+    }
     const { name, email, password } = req.body || {};
     const result = await registerUser(db, { name, email, password });
     return res.status(201).json({
@@ -1413,6 +1513,9 @@ app.post('/api/auth/signup', async (req, res) => {
 
 app.post('/api/auth/login', async (req, res) => {
   try {
+    if (!db) {
+      return res.status(503).json({ error: 'MySQL database is not configured on this deployment.' });
+    }
     const { email, password } = req.body || {};
     const result = await authenticateUser(db, { email, password });
     return res.json({
@@ -1428,6 +1531,9 @@ app.post('/api/auth/login', async (req, res) => {
 
 app.get('/api/auth/login-logs', async (req, res) => {
   try {
+    if (!db) {
+      return res.json({ success: true, logs: [] });
+    }
     const { email, limit } = req.query;
     const logs = await fetchUserLoginLogs(db, email, limit);
     return res.json({ success: true, logs });
@@ -1441,8 +1547,12 @@ app.get('/api/auth/login-logs', async (req, res) => {
 // =========================================================================
 app.get('/api/stats', async (req, res) => {
   try {
-    const [[phoneCount]] = await db.execute('SELECT COUNT(*) as cnt FROM phone_threat_records WHERE is_scam = 1').catch(() => [[{ cnt: 5 }]]);
-    const [[emailCount]] = await db.execute('SELECT COUNT(*) as cnt FROM email_threat_records').catch(() => [[{ cnt: 7 }]]);
+    const [[phoneCount]] = db
+      ? await db.execute('SELECT COUNT(*) as cnt FROM phone_threat_records WHERE is_scam = 1').catch(() => [[{ cnt: SEEDED_PHONE_THREATS.length }]])
+      : [[{ cnt: SEEDED_PHONE_THREATS.length }]];
+    const [[emailCount]] = db
+      ? await db.execute('SELECT COUNT(*) as cnt FROM email_threat_records').catch(() => [[{ cnt: SEEDED_EMAIL_THREATS.length }]])
+      : [[{ cnt: SEEDED_EMAIL_THREATS.length }]];
     
     const phones = phoneCount?.cnt || 0;
     const emails = emailCount?.cnt || 0;
@@ -1470,6 +1580,9 @@ app.get('/api/stats', async (req, res) => {
 
 app.get('/api/soc-summary', async (req, res) => {
   try {
+    if (!db) {
+      return res.status(503).json({ error: 'MySQL database is not configured on this deployment.' });
+    }
     const [rows] = await db.query('CALL sp_get_soc_summary()');
     const summary = rows?.[0]?.[0] || {};
     return res.json({ success: true, summary });
@@ -1483,21 +1596,29 @@ app.get('/api/soc-summary', async (req, res) => {
 // =========================================================================
 app.get('/api/dashboard-intel', async (req, res) => {
   try {
-    const [phoneRows] = await db.execute(
-      'SELECT id, phone_number, carrier, country_code, report_count, threat_category, is_scam, fn_get_risk_level(report_count, is_scam) AS severity_level, created_at FROM phone_threat_records WHERE is_scam = 1 ORDER BY report_count DESC, id DESC LIMIT 50'
-    ).catch(() => [[]]);
+    const [phoneRows] = db
+      ? await db.execute(
+          'SELECT id, phone_number, carrier, country_code, report_count, threat_category, is_scam, fn_get_risk_level(report_count, is_scam) AS severity_level, created_at FROM phone_threat_records WHERE is_scam = 1 ORDER BY report_count DESC, id DESC LIMIT 50'
+        ).catch(() => [SEEDED_PHONE_THREATS.map((p, idx) => ({ id: idx + 1, ...p }))])
+      : [SEEDED_PHONE_THREATS.map((p, idx) => ({ id: idx + 1, ...p }))];
 
-    const [emailRows] = await db.execute(
-      'SELECT id, email_address, domain, threat_category, report_count, is_scam, fn_get_risk_level(report_count, is_scam) AS severity_level, notes, created_at FROM email_threat_records ORDER BY report_count DESC, id DESC LIMIT 50'
-    ).catch(() => [[]]);
+    const [emailRows] = db
+      ? await db.execute(
+          'SELECT id, email_address, domain, threat_category, report_count, is_scam, fn_get_risk_level(report_count, is_scam) AS severity_level, notes, created_at FROM email_threat_records ORDER BY report_count DESC, id DESC LIMIT 50'
+        ).catch(() => [SEEDED_EMAIL_THREATS.map((e, idx) => ({ id: idx + 1, ...e }))])
+      : [SEEDED_EMAIL_THREATS.map((e, idx) => ({ id: idx + 1, ...e }))];
 
-    const [phoneCats] = await db.execute(
-      'SELECT threat_category, COUNT(*) as count, SUM(report_count) as total_reports FROM phone_threat_records WHERE is_scam = 1 GROUP BY threat_category'
-    ).catch(() => [[]]);
+    const [phoneCats] = db
+      ? await db.execute(
+          'SELECT threat_category, COUNT(*) as count, SUM(report_count) as total_reports FROM phone_threat_records WHERE is_scam = 1 GROUP BY threat_category'
+        ).catch(() => [[]])
+      : [[]];
 
-    const [emailCats] = await db.execute(
-      'SELECT threat_category, COUNT(*) as count, SUM(report_count) as total_reports FROM email_threat_records GROUP BY threat_category'
-    ).catch(() => [[]]);
+    const [emailCats] = db
+      ? await db.execute(
+          'SELECT threat_category, COUNT(*) as count, SUM(report_count) as total_reports FROM email_threat_records GROUP BY threat_category'
+        ).catch(() => [[]])
+      : [[]];
 
     const totalPhoneReports = phoneRows.reduce((sum, r) => sum + (r.report_count || 1), 0);
     const totalEmailReports = emailRows.reduce((sum, r) => sum + (r.report_count || 1), 0);
@@ -1516,7 +1637,7 @@ app.get('/api/dashboard-intel', async (req, res) => {
         activeHotspots: 6
       },
       telemetry: {
-        database: 'ONLINE',
+        database: db ? 'ONLINE' : 'SERVERLESS_SEED',
         tier1Heuristics: 'ACTIVE_SUB_MS',
         tier2AiModel: isOllamaReachable
           ? 'OLLAMA_LLAMA_3_2'

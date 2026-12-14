@@ -7,7 +7,7 @@
  */
 
 import path from 'node:path';
-import { PDFParse } from 'pdf-parse';
+import zlib from 'node:zlib';
 
 export const ALLOWED_REPORT_EXTENSIONS = new Set(['.pdf', '.json', '.txt', '.md']);
 
@@ -185,6 +185,100 @@ function extractAnalyzedContent(text = '', jsonObj = null) {
   return String(text || '').trim().slice(0, 800);
 }
 
+function decodePdfLiteralString(raw = '') {
+  return String(raw)
+    .replace(/\\([()\\])/g, '$1')
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\([0-7]{1,3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+function extractTextFromPdfOperators(streamText = '') {
+  const chunks = [];
+  const tjMatches = streamText.matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj/g);
+  for (const m of tjMatches) {
+    const decoded = decodePdfLiteralString(m[1]).trim();
+    if (decoded) chunks.push(decoded);
+  }
+
+  const tjArrayMatches = streamText.matchAll(/\[([\s\S]*?)\]\s*TJ/g);
+  for (const m of tjArrayMatches) {
+    const inner = [];
+    for (const part of m[1].matchAll(/\(([^()\\]*(?:\\.[^()\\]*)*)\)/g)) {
+      inner.push(decodePdfLiteralString(part[1]));
+    }
+    const line = inner.join('').trim();
+    if (line) chunks.push(line);
+  }
+
+  return chunks.join('\n').trim();
+}
+
+function extractPdfTextPureNode(buffer) {
+  const latin = buffer.toString('latin1');
+  if (!latin.startsWith('%PDF')) {
+    throw new Error('Uploaded .pdf file is invalid or corrupted.');
+  }
+
+  const collected = [];
+  const streamRegex = /stream\r?\n([\s\S]*?)\r?\n?endstream/g;
+  let match;
+  while ((match = streamRegex.exec(latin)) !== null) {
+    const rawStream = match[1];
+    const streamBuf = Buffer.from(rawStream, 'latin1');
+    let textStream = rawStream;
+
+    try {
+      const inflated = zlib.inflateSync(streamBuf);
+      textStream = inflated.toString('latin1');
+    } catch {
+      // Not Flate-compressed or partial stream; inspect raw stream text
+    }
+
+    const opText = extractTextFromPdfOperators(textStream);
+    if (opText) {
+      collected.push(opText);
+    }
+  }
+
+  if (collected.length > 0) {
+    return collected.join('\n').trim();
+  }
+
+  const directOpText = extractTextFromPdfOperators(latin);
+  if (directOpText) {
+    return directOpText;
+  }
+
+  return latin.replace(/[^\x20-\x7E\r\n]/g, ' ').replace(/\s{3,}/g, ' ').trim();
+}
+
+async function tryPdfParseDynamic(buffer) {
+  if (typeof globalThis.DOMMatrix === 'undefined') {
+    globalThis.DOMMatrix = class DOMMatrixShim {
+      constructor() {
+        this.a = 1; this.b = 0; this.c = 0; this.d = 1; this.e = 0; this.f = 0;
+      }
+    };
+  }
+  await import('pdf-parse/worker').catch(() => {});
+  const mod = await import('pdf-parse');
+  const PDFParseClass = mod?.PDFParse || mod?.default?.PDFParse || mod?.default;
+  if (typeof PDFParseClass !== 'function') {
+    throw new Error('PDFParse constructor unavailable');
+  }
+  const parser = new PDFParseClass({ data: buffer });
+  try {
+    const result = await parser.getText();
+    return String(result?.text || '').trim();
+  } finally {
+    if (typeof parser.destroy === 'function') {
+      await parser.destroy().catch(() => {});
+    }
+  }
+}
+
 export async function extractTextFromUploadedFile(file) {
   if (!file || !file.buffer || file.buffer.length === 0) {
     throw new Error('Uploaded report file is empty (0 bytes).');
@@ -209,12 +303,9 @@ export async function extractTextFromUploadedFile(file) {
     return { text: file.buffer.toString('utf8'), jsonObj: null };
   }
 
-  // .pdf
+  // .pdf: try dynamic pdf-parse first, then fall back to zero-dependency pure-Node PDF extractor
   try {
-    const parser = new PDFParse({ data: file.buffer });
-    const result = await parser.getText();
-    await parser.destroy();
-    const extracted = String(result?.text || '').trim();
+    const extracted = await tryPdfParseDynamic(file.buffer);
     if (extracted) {
       return { text: extracted, jsonObj: null };
     }
@@ -222,13 +313,7 @@ export async function extractTextFromUploadedFile(file) {
     console.warn('⚠️ PDFParse fallback triggered:', err.message);
   }
 
-  // Fallback only if valid PDF header exists with minimal uncompressed text
-  const latinRaw = file.buffer.toString('latin1');
-  if (!latinRaw.startsWith('%PDF')) {
-    throw new Error('Uploaded .pdf file is invalid or corrupted.');
-  }
-  const latinText = latinRaw.replace(/[^\x20-\x7E\r\n]/g, ' ');
-  return { text: latinText, jsonObj: null };
+  return { text: extractPdfTextPureNode(file.buffer), jsonObj: null };
 }
 
 export async function parseUploadedReport(file) {
