@@ -624,7 +624,7 @@ export const AiScamAnalyzer = ({ onExportToReport }) => {
       <StatsBanner />
 
       {/* NAVIGATION TABS (SMS/Text, Phone Lookup, Email Analyzer) */}
-      <div className="bg-slate-100/90 dark:bg-[#080d1a]/90 p-1.5 rounded-2xl border border-slate-200/90 dark:border-cyan-500/20 flex gap-1.5 shadow-sm backdrop-blur-xl">
+      <div className="bg-slate-100/90 dark:bg-[#080d1a]/90 p-1.5 rounded-2xl border border-slate-200/90 dark:border-cyan-500/20 grid grid-cols-1 sm:grid-cols-3 gap-1.5 shadow-sm backdrop-blur-xl">
         <button
           id="tab-btn-text"
           type="button"

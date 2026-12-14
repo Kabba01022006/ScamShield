@@ -63,38 +63,40 @@ export const UnifiedThreatCard = ({
 
   const score = result.risk_score ?? (result.is_scam ? 85 : 15);
   const level = (result.risk_level || (score >= 75 ? 'HIGH' : score >= 40 ? 'MEDIUM' : 'SAFE')).toUpperCase();
-  const themeKey = level === 'HIGH' ? 'rose' : level === 'MEDIUM' ? 'amber' : level === 'IRRELEVANT' ? 'slate' : 'emerald';
+  const isIrrelevant = level === 'IRRELEVANT' || level === 'IRRELEVANT_CONTENT';
+  const isSafeOrZero = score <= 15 || isIrrelevant || level === 'SAFE';
+  const themeKey = level === 'HIGH' ? 'rose' : (level === 'MEDIUM' || level === 'SUSPICIOUS') ? 'amber' : isIrrelevant ? 'slate' : 'emerald';
   const theme = COLOR_THEMES[themeKey] || COLOR_THEMES.slate;
 
   // Trigger Source Identification
-  const source = result.source || (result.threat_category ? 'DATABASE_RECORD' : 'HEURISTIC_RULE');
+  const source = result.source || (result.threat_category ? 'DATABASE_RECORD' : 'HEURISTIC_FALLBACK');
 
   const getSourceBadge = () => {
     if (source === 'DATABASE_RECORD') {
       return {
-        label: 'Database Threat Record',
+        label: result.engine_label || 'Database Threat Record',
         icon: Database,
         classes: 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
       };
     }
     if (source === 'GEMINI_CLOUD_FALLBACK') {
       return {
-        label: 'Gemini Cloud AI Fallback',
+        label: result.engine_label || 'Gemini Cloud AI Fallback',
         icon: Cpu,
         classes: 'bg-purple-500/10 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800'
       };
     }
     if (source === 'AI_ANALYSIS') {
       return {
-        label: 'Ollama Llama 3.2 SLM Agent',
+        label: result.engine_label || 'Ollama Llama 3.2 SLM Agent',
         icon: Cpu,
         classes: 'bg-purple-500/10 text-purple-700 dark:text-purple-300 border-purple-200 dark:border-purple-800'
       };
     }
     return {
-      label: 'Deterministic Heuristics Engine',
+      label: result.engine_label || 'Deterministic Heuristics Engine (Offline Fallback)',
       icon: Zap,
-      classes: 'bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 border-cyan-200 dark:border-cyan-800'
+      classes: 'bg-amber-500/10 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700'
     };
   };
 
@@ -189,7 +191,7 @@ Timestamp: ${new Date().toISOString()}`;
       className="bg-white dark:bg-[#080d1a]/95 border border-slate-200/90 dark:border-[#00e5ff]/20 rounded-3xl overflow-hidden shadow-xl shadow-slate-200/40 dark:shadow-[0_0_35px_rgba(0,229,255,0.08)] transition-all animate-in fade-in slide-in-from-bottom-3 duration-300"
     >
       {/* 1. TOP SEVERITY BANNER */}
-      {level === 'IRRELEVANT' ? (
+      {isIrrelevant ? (
         <div className="bg-gradient-to-r from-slate-500 to-slate-600 text-white px-6 py-3.5 flex items-center gap-3">
           <Info className="w-5 h-5 shrink-0 text-slate-200" />
           <p className="text-xs font-bold">
@@ -248,7 +250,7 @@ Timestamp: ${new Date().toISOString()}`;
             <div
               className={`w-24 h-24 rounded-2xl flex flex-col items-center justify-center font-black border bg-white dark:bg-[#040711] ${theme.gauge} shadow-xs shrink-0`}
             >
-              {level === 'IRRELEVANT' ? (
+              {isIrrelevant ? (
                 <>
                   <span className="text-3xl tracking-tight">0%</span>
                   <span className="text-[10px] uppercase tracking-widest text-slate-400 font-bold">N/A</span>
@@ -266,8 +268,9 @@ Timestamp: ${new Date().toISOString()}`;
               <div className="flex flex-wrap items-center gap-2">
                 <span className={`inline-block px-3 py-1 rounded-full text-xs font-black uppercase tracking-wider ${theme.badge}`}>
                   {level === 'HIGH' ? 'CRITICAL FRAUD / PHISHING'
+                    : level === 'SUSPICIOUS' ? 'SUSPICIOUS — SOCIAL ENGINEERING'
                     : level === 'MEDIUM' ? 'ELEVATED SUSPICION'
-                    : level === 'IRRELEVANT' ? 'IRRELEVANT CONTENT'
+                    : isIrrelevant ? 'IRRELEVANT CONTENT'
                     : 'STANDARD SAFE'}
                 </span>
 
@@ -278,11 +281,11 @@ Timestamp: ${new Date().toISOString()}`;
               </div>
 
               <h3 className="text-xl font-black text-slate-900 dark:text-white">
-                {level === 'IRRELEVANT'
+                {isIrrelevant
                   ? 'Irrelevant / Non-Scam Content'
                   : result.is_scam || score >= 75
                   ? 'Confirmed Threat Vector Pattern'
-                  : score >= 40
+                  : score >= 40 || level === 'SUSPICIOUS'
                   ? 'Suspicious Signal Anomaly'
                   : 'Standard Legitimate Pattern'}
               </h3>
@@ -300,7 +303,7 @@ Timestamp: ${new Date().toISOString()}`;
                   <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md font-semibold text-[11px] ${
                     result.is_scam
                       ? 'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-300'
-                      : level === 'MEDIUM'
+                      : (level === 'MEDIUM' || level === 'SUSPICIOUS')
                       ? 'bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300'
                       : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
                   }`}>
@@ -336,15 +339,17 @@ Timestamp: ${new Date().toISOString()}`;
               {copied ? 'Copied to Clipboard' : 'Copy Incident Summary'}
             </button>
 
-            <button
-              id="export-pdf-btn"
-              type="button"
-              onClick={handleExportPDF}
-              className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#00e5ff] via-[#818cf8] to-[#a855f7] hover:opacity-95 text-black text-xs font-black flex items-center gap-2 transition-all shadow-lg shadow-[#00e5ff]/20 active:scale-95"
-            >
-              <Download className="w-3.5 h-3.5" />
-              Download Cyber Cell PDF Report
-            </button>
+            {!isSafeOrZero && (
+              <button
+                id="export-pdf-btn"
+                type="button"
+                onClick={handleExportPDF}
+                className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#00e5ff] via-[#818cf8] to-[#a855f7] hover:opacity-95 text-black text-xs font-black flex items-center gap-2 transition-all shadow-lg shadow-[#00e5ff]/20 active:scale-95"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Cyber Cell PDF Report
+              </button>
+            )}
 
             {score >= 40 && onExportToReport && (
               <button

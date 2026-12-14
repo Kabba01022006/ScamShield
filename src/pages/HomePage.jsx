@@ -257,7 +257,7 @@ export const HomePage = () => {
           ))}
         </div>
 
-        <div className={`${card} grid grid-cols-3 divide-x divide-slate-100 dark:divide-slate-800 text-center`}>
+        <div className={`${card} grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-100 dark:divide-slate-800 text-center`}>
           <div className="p-4 sm:p-5">
             <div className="text-2xl sm:text-3xl font-black font-mono text-slate-900 dark:text-white">{scams.length}</div>
             <div className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 font-medium">Scams reported</div>

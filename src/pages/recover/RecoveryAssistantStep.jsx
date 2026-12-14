@@ -25,8 +25,7 @@ import {
   Wand2,
   X,
   ExternalLink,
-  ClipboardCheck,
-  Paperclip
+  ClipboardCheck
 } from 'lucide-react';
 import { API_BASE_URL } from '../../config';
 import { useRecoveryStore } from '../../store/useRecoveryStore';
@@ -159,9 +158,6 @@ export const RecoveryAssistantStep = () => {
   const [copiedArtifactKey, setCopiedArtifactKey] = useState(null);
   const [isSavingCase, setIsSavingCase] = useState(false);
   const [saveCaseStatus, setSaveCaseStatus] = useState(null);
-  const [attachedFile, setAttachedFile] = useState(null);
-  const [isDragging, setIsDragging] = useState(false);
-  const fileInputRef = useRef(null);
 
   // Calming breathing widget state
   const [showBreathing, setShowBreathing] = useState(false);
@@ -219,34 +215,19 @@ export const RecoveryAssistantStep = () => {
     };
   }, [ttsSupported]);
 
-  const handleFileSelect = (file) => {
-    if (!file) return;
-    const ext = `.${String(file.name.split('.').pop() || '').toLowerCase()}`;
-    if (!['.pdf', '.json', '.txt', '.md'].includes(ext)) {
-      setError('Unsupported file type. Please upload a .pdf, .json, .txt, or .md ScamShield report.');
-      return;
-    }
-    setError(null);
-    setAttachedFile(file);
-  };
-
   const sendMessage = async (rawText) => {
     const text = (rawText !== undefined ? rawText : input).trim();
-    const fileToUpload = rawText === undefined ? attachedFile : null;
-    if ((!text && !fileToUpload) || isSending) return;
+    if (!text || isSending) return;
 
     setError(null);
     if (rawText === undefined) {
       setInput('');
-      setAttachedFile(null);
     }
 
     const userMsg = {
       id: `user-${Date.now()}`,
       role: 'user',
-      content: fileToUpload
-        ? `${text ? `${text}\n` : ''}[Attached Report: ${fileToUpload.name}]`
-        : text
+      content: text
     };
 
     const baseMessages =
@@ -264,31 +245,16 @@ export const RecoveryAssistantStep = () => {
             : m.content
       }));
 
-      let res;
-      if (fileToUpload) {
-        const formData = new FormData();
-        formData.append('report', fileToUpload);
-        formData.append('message', text);
-        formData.append('history', JSON.stringify(historyPayload));
-        if (activeDossier) {
-          formData.append('case_dossier', JSON.stringify(activeDossier));
-        }
-        res = await fetch(`${API_BASE_URL}/api/recovery/upload-report`, {
-          method: 'POST',
-          body: formData
-        });
-      } else {
-        res = await fetch(`${API_BASE_URL}/api/recovery-chat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            message: text,
-            history: historyPayload,
-            completedSteps,
-            previousDossier: activeDossier
-          })
-        });
-      }
+      const res = await fetch(`${API_BASE_URL}/api/recovery-chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: text,
+          history: historyPayload,
+          completedSteps,
+          previousDossier: activeDossier
+        })
+      });
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
@@ -369,15 +335,36 @@ export const RecoveryAssistantStep = () => {
     }
   };
 
+  const formatStepsForPlainText = (msg) => {
+    if (Array.isArray(msg.action_steps) && msg.action_steps.length > 0) {
+      return msg.action_steps
+        .map((s, i) => {
+          const title = stripLeadingStepNumber(s?.title || '');
+          const detail = stripLeadingStepNumber(s?.detail || '');
+          const urgencyTag = s?.urgency ? `[${String(s.urgency).toUpperCase()}] ` : '';
+          const headline = title || detail;
+          const body = detail && detail !== title ? ` — ${detail}` : '';
+          const sub =
+            Array.isArray(s?.how_to_steps) && s.how_to_steps.length > 0
+              ? `\n${s.how_to_steps.map((h) => `   - ${stripLeadingStepNumber(h)}`).join('\n')}`
+              : '';
+          return `${i + 1}. ${urgencyTag}${headline}${body}${sub}`;
+        })
+        .join('\n');
+    }
+    if (Array.isArray(msg.immediate_steps) && msg.immediate_steps.length > 0) {
+      return msg.immediate_steps
+        .map((s, i) => `${i + 1}. ${stripLeadingStepNumber(s)}`)
+        .join('\n');
+    }
+    return '';
+  };
+
   const handleCopyMessage = async (msg) => {
-    const stepsText =
-      msg.immediate_steps && msg.immediate_steps.length > 0
-        ? `\n\nImmediate Safe Next Steps:\n${msg.immediate_steps
-            .map((s, i) => `${i + 1}. ${s}`)
-            .join('\n')}`
-        : '';
+    const formattedSteps = formatStepsForPlainText(msg);
+    const stepsText = formattedSteps ? `\n\nImmediate Action Steps:\n${formattedSteps}` : '';
     try {
-      await navigator.clipboard.writeText(`${msg.content}${stepsText}`);
+      await navigator.clipboard.writeText(`${msg.immediate_verdict || msg.content}${stepsText}`);
       setCopiedId(msg.id);
       setTimeout(() => setCopiedId(null), 2000);
     } catch {
@@ -394,11 +381,15 @@ export const RecoveryAssistantStep = () => {
     }
 
     window.speechSynthesis.cancel();
-    const stepsText =
-      msg.immediate_steps && msg.immediate_steps.length > 0
-        ? ` Immediate safe next steps: ${msg.immediate_steps.join('. ')}`
+    const spokenSteps =
+      Array.isArray(msg.action_steps) && msg.action_steps.length > 0
+        ? msg.action_steps
+            .map((s, i) => `Step ${i + 1}: ${stripLeadingStepNumber(s?.title || '')}. ${stripLeadingStepNumber(s?.detail || '')}`)
+            .join(' ')
+        : msg.immediate_steps && msg.immediate_steps.length > 0
+        ? `Immediate safe next steps: ${msg.immediate_steps.map((s) => stripLeadingStepNumber(s)).join('. ')}`
         : '';
-    const utterance = new SpeechSynthesisUtterance(`${msg.content}${stepsText}`);
+    const utterance = new SpeechSynthesisUtterance(`${msg.immediate_verdict || msg.content} ${spokenSteps}`.trim());
     utterance.rate = 0.96;
     utterance.onend = () => setSpeakingMsgId(null);
     utterance.onerror = () => setSpeakingMsgId(null);
@@ -446,10 +437,11 @@ export const RecoveryAssistantStep = () => {
 
     displayMessages.forEach((m) => {
       lines.push(m.role === 'user' ? 'YOU:' : 'AI RECOVERY EXPERT:');
-      lines.push(m.content);
-      if (m.immediate_steps && m.immediate_steps.length > 0) {
-        lines.push('Immediate Safe Next Steps:');
-        m.immediate_steps.forEach((s, i) => lines.push(`  ${i + 1}. ${s}`));
+      if (m.immediate_verdict || m.content) lines.push(m.immediate_verdict || m.content);
+      const formatted = formatStepsForPlainText(m);
+      if (formatted) {
+        lines.push('Immediate Action Steps:');
+        lines.push(formatted);
       }
       lines.push('');
     });
@@ -506,6 +498,9 @@ export const RecoveryAssistantStep = () => {
     if (ttsSupported) window.speechSynthesis.cancel();
     setSpeakingMsgId(null);
     clearChatMessages();
+    setCaseDossier(null);
+    setSaveCaseStatus(null);
+    setAttachedFile(null);
     setError(null);
     setInput('');
   };
@@ -513,26 +508,11 @@ export const RecoveryAssistantStep = () => {
   const currentBreathPhase = BREATH_PHASES[breathPhaseIdx];
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       {/* Main Chat Container (Left/Main Column) */}
       <section
         aria-label="AI Cybersecurity Recovery Assistant"
-        onDragOver={(e) => {
-          e.preventDefault();
-          setIsDragging(true);
-        }}
-        onDragLeave={() => setIsDragging(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setIsDragging(false);
-          const dropped = e.dataTransfer?.files?.[0];
-          if (dropped) handleFileSelect(dropped);
-        }}
-        className={`lg:col-span-8 bg-white dark:bg-[#080d1a]/95 backdrop-blur-xl border rounded-3xl shadow-xl overflow-hidden flex flex-col min-h-[540px] justify-between transition-colors ${
-          isDragging
-            ? 'border-cyan-500 ring-2 ring-cyan-500/30'
-            : 'border-slate-200/90 dark:border-cyan-500/20'
-        }`}
+        className="lg:col-span-8 w-full bg-white dark:bg-[#080d1a]/95 backdrop-blur-xl border border-slate-200/90 dark:border-cyan-500/20 rounded-3xl shadow-xl overflow-hidden flex flex-col min-h-[680px] justify-between transition-colors"
       >
         {/* Chat Header */}
         <div className="px-5 sm:px-6 py-4 border-b border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-[#040711]/90 flex flex-wrap items-center justify-between gap-3">
@@ -714,32 +694,34 @@ export const RecoveryAssistantStep = () => {
           </div>
         )}
 
-        {/* Starter Scenario Pills (shown before user starts chatting) */}
+        {/* Empty-State Co-Pilot Workspace (Quick Start) */}
         {chatMessages.length === 0 && (
-          <div className="px-5 sm:px-6 py-5 space-y-2.5">
-            <p className="text-[11px] font-bold uppercase tracking-wider font-mono text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-purple-500" />
-              Quick Start — Pick what happened to you
-            </p>
-            <div className="flex flex-wrap gap-2">
-              {STARTER_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  disabled={isSending}
-                  onClick={() => sendMessage(prompt)}
-                  className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-cyan-500/10 dark:bg-[#040711] dark:hover:bg-[#00e5ff]/10 text-slate-700 dark:text-slate-200 hover:text-cyan-700 dark:hover:text-[#00e5ff] border border-slate-200 dark:border-white/10 hover:border-cyan-500/40 transition-all text-left disabled:opacity-50"
-                >
-                  {prompt}
-                </button>
-              ))}
+          <div className="flex-1 flex flex-col justify-center px-5 sm:px-8 py-6 space-y-6">
+            <div className="space-y-3">
+              <p className="text-[11px] font-bold uppercase tracking-wider font-mono text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-purple-500" />
+                Quick Start — Pick what happened to you
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {STARTER_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    disabled={isSending}
+                    onClick={() => sendMessage(prompt)}
+                    className="p-3.5 rounded-2xl text-xs sm:text-[13px] font-semibold bg-slate-50 hover:bg-cyan-500/10 dark:bg-[#040711] dark:hover:bg-[#00e5ff]/10 text-slate-800 dark:text-slate-200 hover:text-cyan-700 dark:hover:text-[#00e5ff] border border-slate-200/90 dark:border-white/10 hover:border-cyan-500/40 transition-all text-left disabled:opacity-50 shadow-sm"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         )}
 
         {/* Messages Area */}
         {(displayMessages.length > 0 || isSending || error) && (
-        <div className="p-5 sm:p-6 space-y-5 min-h-[340px] max-h-[680px] overflow-y-auto flex-1">
+        <div className="p-5 sm:p-6 space-y-5 min-h-[460px] max-h-[760px] overflow-y-auto flex-1">
           {displayMessages.map((msg, idx) => {
             const isUser = msg.role === 'user';
             const isHowToGuide =
@@ -788,10 +770,10 @@ export const RecoveryAssistantStep = () => {
                 className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} space-y-2`}
               >
                 <div
-                  className={`max-w-[92%] sm:max-w-[85%] rounded-2xl px-4 py-3.5 text-sm leading-relaxed ${
+                  className={`rounded-2xl px-4 sm:px-5 py-4 text-sm leading-relaxed ${
                     isUser
-                      ? 'bg-gradient-to-r from-[#00e5ff] via-[#818cf8] to-[#a855f7] text-black font-semibold rounded-br-sm shadow-md shadow-[#00e5ff]/15'
-                      : 'bg-slate-50 dark:bg-[#040711] border border-slate-200/90 dark:border-slate-800 text-slate-800 dark:text-slate-200 rounded-bl-sm space-y-3'
+                      ? 'max-w-[85%] bg-gradient-to-r from-[#00e5ff] via-[#818cf8] to-[#a855f7] text-black font-semibold rounded-br-sm shadow-md shadow-[#00e5ff]/15'
+                      : 'w-full max-w-[96%] sm:max-w-[94%] bg-slate-50 dark:bg-[#040711] border border-slate-200/90 dark:border-slate-800 text-slate-800 dark:text-slate-200 rounded-bl-sm space-y-3'
                   }`}
                 >
                   {/* Assistant Meta Header: Severity Badge + Incident Type */}
@@ -880,9 +862,11 @@ export const RecoveryAssistantStep = () => {
                     )}
 
                   {/* Immediate Verdict */}
-                  <div className="space-y-2 whitespace-pre-line font-medium">
-                    {verdictText}
-                  </div>
+                  {verdictText && (
+                    <div className="space-y-2 whitespace-pre-line font-medium">
+                      {verdictText}
+                    </div>
+                  )}
 
                   {/* Clarifying Questions Quick-Reply Chips */}
                   {!isUser && Array.isArray(msg.clarifying_questions) && msg.clarifying_questions.length > 0 && (
@@ -908,59 +892,57 @@ export const RecoveryAssistantStep = () => {
                     </div>
                   )}
 
-                  {/* Structured Action Steps (single sequential numbering + urgency pill per card) */}
+                  {/* Structured Action Steps Cards (Step N badge + urgency pill + detail + how_to_steps) */}
                   {!isUser && normalizedSteps.length > 0 && (
                     <div className="mt-3 p-3.5 rounded-xl bg-white dark:bg-[#080d1a] border border-cyan-500/25 space-y-2.5">
                       <div className="text-[11px] font-black uppercase tracking-wider font-mono text-cyan-700 dark:text-[#00e5ff] flex items-center gap-1.5">
                         <CheckSquare className="w-3.5 h-3.5" />
                         {isHowToGuide ? 'Step-by-Step Portal Walkthrough' : 'Immediate Action Steps'}
                       </div>
-                      <ol className="space-y-2.5 text-xs sm:text-[13px] text-slate-700 dark:text-slate-300 list-none pl-0">
+                      <div className="space-y-2.5 text-xs sm:text-[13px] text-slate-700 dark:text-slate-300">
                         {normalizedSteps.map((step, sIdx) => {
                           const pill = getStepUrgencyPill(step.urgency);
                           return (
-                            <li
+                            <div
                               key={sIdx}
-                              className="flex items-start gap-2.5 p-2.5 rounded-lg bg-slate-50/80 dark:bg-[#040711] border border-slate-200/70 dark:border-white/10"
+                              className="p-3 rounded-lg bg-slate-50/80 dark:bg-[#040711] border border-slate-200/70 dark:border-white/10 space-y-1.5"
                             >
-                              <span className="w-5 h-5 rounded-md bg-cyan-500/15 text-cyan-700 dark:text-[#00e5ff] font-mono font-black text-[11px] flex items-center justify-center shrink-0 mt-0.5">
-                                {sIdx + 1}
-                              </span>
-                              <div className="flex-1 min-w-0 space-y-1">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  {step.title && (
-                                    <span className="font-bold text-slate-900 dark:text-white">
-                                      {step.title}
-                                    </span>
-                                  )}
-                                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-black font-mono uppercase border ${pill.cls}`}>
-                                    {pill.label}
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-700 dark:text-[#00e5ff] font-mono font-black text-[10px] uppercase tracking-wider shrink-0">
+                                  Step {sIdx + 1}
+                                </span>
+                                {step.title && (
+                                  <span className="font-bold text-slate-900 dark:text-white">
+                                    {step.title}
                                   </span>
-                                </div>
-                                {step.detail && step.detail !== step.title && (
-                                  <p className="font-medium leading-snug text-slate-700 dark:text-slate-300">
-                                    {step.detail}
-                                  </p>
                                 )}
-                                {Array.isArray(step.how_to_steps) && step.how_to_steps.length > 0 && (
-                                  <div className="mt-2 pt-2 border-t border-slate-200/60 dark:border-white/10 space-y-1">
-                                    <p className="text-[10px] font-black uppercase tracking-wider font-mono text-cyan-700 dark:text-[#00e5ff]">
-                                      How to do it:
-                                    </p>
-                                    <ol className="list-decimal pl-4 space-y-0.5 text-[11px] sm:text-xs text-slate-600 dark:text-slate-400">
-                                      {step.how_to_steps.map((sub, subIdx) => (
-                                        <li key={subIdx} className="leading-snug">
-                                          {sub}
-                                        </li>
-                                      ))}
-                                    </ol>
-                                  </div>
-                                )}
+                                <span className={`px-1.5 py-0.5 rounded text-[9px] font-black font-mono uppercase border ${pill.cls}`}>
+                                  {pill.label}
+                                </span>
                               </div>
-                            </li>
+                              {step.detail && step.detail !== step.title && (
+                                <p className="font-medium leading-snug text-slate-700 dark:text-slate-300">
+                                  {step.detail}
+                                </p>
+                              )}
+                              {Array.isArray(step.how_to_steps) && step.how_to_steps.length > 0 && (
+                                <div className="mt-2 pt-2 border-t border-slate-200/60 dark:border-white/10 space-y-1">
+                                  <p className="text-[10px] font-black uppercase tracking-wider font-mono text-cyan-700 dark:text-[#00e5ff]">
+                                    How to do it:
+                                  </p>
+                                  <ol className="list-decimal pl-4 space-y-0.5 text-[11px] sm:text-xs text-slate-600 dark:text-slate-400">
+                                    {step.how_to_steps.map((sub, subIdx) => (
+                                      <li key={subIdx} className="leading-snug">
+                                        {sub}
+                                      </li>
+                                    ))}
+                                  </ol>
+                                </div>
+                              )}
+                            </div>
                           );
                         })}
-                      </ol>
+                      </div>
                     </div>
                   )}
 
@@ -1135,51 +1117,7 @@ export const RecoveryAssistantStep = () => {
           }}
           className="p-4 sm:p-5 border-t border-slate-200/80 dark:border-white/10 bg-slate-50/70 dark:bg-[#040711]/90 space-y-2.5"
         >
-          {/* Attachment Pill */}
-          {attachedFile && (
-            <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-cyan-500/10 border border-cyan-500/30 text-xs">
-              <div className="flex items-center gap-2 min-w-0">
-                <FileText className="w-3.5 h-3.5 text-cyan-600 dark:text-[#00e5ff] shrink-0" />
-                <span className="font-bold text-slate-900 dark:text-white truncate">
-                  {attachedFile.name}
-                </span>
-                <span className="text-[10px] font-mono text-cyan-700 dark:text-[#00e5ff] shrink-0">
-                  Ready for auto-triage
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setAttachedFile(null)}
-                className="p-0.5 rounded text-slate-500 hover:text-rose-500"
-                aria-label="Remove attached report"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".pdf,.json,.txt,.md"
-            className="hidden"
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) handleFileSelect(f);
-              e.target.value = '';
-            }}
-          />
-
           <div className="flex items-end gap-2 bg-white dark:bg-[#080d1a] border border-slate-200 dark:border-white/10 focus-within:border-cyan-500 dark:focus-within:border-[#00e5ff]/60 rounded-2xl p-2 shadow-sm transition-colors">
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={isSending}
-              title="Upload ScamShield Report (.pdf, .json, .txt, .md)"
-              className="p-2.5 rounded-xl border bg-slate-100 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-cyan-600 dark:hover:text-[#00e5ff] transition-colors shrink-0"
-            >
-              <Paperclip className="w-4 h-4" />
-            </button>
             <textarea
               ref={inputRef}
               rows={3}
@@ -1187,9 +1125,9 @@ export const RecoveryAssistantStep = () => {
               disabled={isSending}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Describe what happened or drop a ScamShield report (.pdf/.json/.txt)..."
+              placeholder="Describe what happened (e.g., bank, app, amount, or question)..."
               aria-label="Message to AI Recovery Expert"
-              className="flex-1 min-h-[84px] resize-none bg-transparent px-3 py-2 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none font-medium"
+              className="flex-1 min-w-0 min-h-[76px] sm:min-h-[84px] resize-none bg-transparent px-2 sm:px-3 py-2 text-sm text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none font-medium"
             />
             {speechSupported && (
               <button
@@ -1208,8 +1146,8 @@ export const RecoveryAssistantStep = () => {
             )}
             <button
               type="submit"
-              disabled={isSending || (!input.trim() && !attachedFile)}
-              className="px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#00e5ff] via-[#818cf8] to-[#a855f7] text-black font-black text-xs sm:text-sm flex items-center gap-1.5 disabled:opacity-45 active:scale-95 transition-all shrink-0 shadow-md shadow-[#00e5ff]/20"
+              disabled={isSending || !input.trim()}
+              className="px-3 sm:px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#00e5ff] via-[#818cf8] to-[#a855f7] text-black font-black text-xs sm:text-sm flex items-center gap-1.5 disabled:opacity-45 active:scale-95 transition-all shrink-0 shadow-md shadow-[#00e5ff]/20"
             >
               {isSending ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -1263,7 +1201,7 @@ export const RecoveryAssistantStep = () => {
       {/* Right Sidebar: Live Incident Case Dossier */}
       <aside
         aria-label="Live Incident Case Dossier"
-        className="lg:col-span-4 bg-white dark:bg-[#080d1a]/95 backdrop-blur-xl border border-slate-200/90 dark:border-cyan-500/20 rounded-3xl shadow-xl p-5 space-y-4 lg:sticky lg:top-6"
+        className="lg:col-span-4 w-full bg-white dark:bg-[#080d1a]/95 backdrop-blur-xl border border-slate-200/90 dark:border-cyan-500/25 rounded-3xl shadow-xl p-5 sm:p-6 space-y-4 lg:sticky lg:top-6"
       >
         <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200/80 dark:border-white/10">
           <div>
@@ -1333,6 +1271,23 @@ export const RecoveryAssistantStep = () => {
               )}
             </div>
           </div>
+          {activeDossier?.suspect_identifiers?.length > 0 && (
+            <div className="col-span-2 p-2.5 rounded-xl bg-slate-50 dark:bg-[#040711] border border-slate-200/80 dark:border-white/10">
+              <p className="text-[10px] font-bold uppercase font-mono text-slate-500 dark:text-slate-400">
+                Suspect Indicators
+              </p>
+              <div className="flex flex-wrap gap-1 mt-1">
+                {activeDossier.suspect_identifiers.map((idVal) => (
+                  <span
+                    key={idVal}
+                    className="px-2 py-0.5 rounded text-[11px] font-mono font-bold bg-rose-500/10 text-rose-700 dark:text-rose-300 border border-rose-500/25 break-all"
+                  >
+                    {idVal}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Imported Threat Report Badge */}
@@ -1372,10 +1327,10 @@ export const RecoveryAssistantStep = () => {
                     href={link?.href || '#'}
                     target={link?.isExternal ? '_blank' : undefined}
                     rel={link?.isExternal ? 'noopener noreferrer' : undefined}
-                    className="flex items-center justify-between gap-2 p-2 rounded-xl bg-slate-50 dark:bg-[#040711] border border-slate-200/80 dark:border-white/10 hover:border-cyan-500/40 transition-colors text-xs"
+                    className="flex flex-col gap-0.5 p-2.5 rounded-xl bg-slate-50 dark:bg-[#040711] border border-slate-200/80 dark:border-white/10 hover:border-cyan-500/40 transition-colors text-xs"
                   >
-                    <span className="font-bold text-slate-800 dark:text-slate-200 truncate">{ch.name}</span>
-                    <span className="font-mono font-black text-cyan-700 dark:text-[#00e5ff] shrink-0">
+                    <span className="font-bold text-slate-800 dark:text-slate-200 leading-snug">{ch.name}</span>
+                    <span className="font-mono font-black text-cyan-700 dark:text-[#00e5ff] break-all">
                       {ch.contact}
                     </span>
                   </a>

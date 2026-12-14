@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Outlet, NavLink } from 'react-router-dom';
+import { Outlet, NavLink, useLocation } from 'react-router-dom';
 import {
   ShieldAlert,
   AlertOctagon,
@@ -26,6 +26,8 @@ import { useRecoveryStore } from '../../store/useRecoveryStore';
  * 5. Official legal disclaimer banner
  */
 export const RecoverLayout = () => {
+  const location = useLocation();
+  const isAssistantView = location.pathname.includes('/recover/assistant');
   const completedSteps = useRecoveryStore((s) => s.completedSteps);
   const resetProgress = useRecoveryStore((s) => s.resetProgress);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
@@ -41,7 +43,11 @@ export const RecoverLayout = () => {
   };
 
   return (
-    <div className="max-w-5xl mx-auto px-4 py-8 sm:py-10 space-y-8 animate-in fade-in duration-200">
+    <div
+      className={`${
+        isAssistantView ? 'max-w-[1400px]' : 'max-w-6xl'
+      } w-full mx-auto py-4 sm:py-6 space-y-6 animate-in fade-in duration-200`}
+    >
       
       {/* 1. Header Banner */}
       <header className="space-y-4">

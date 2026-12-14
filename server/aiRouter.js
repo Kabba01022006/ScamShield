@@ -119,6 +119,7 @@ export async function routeAiJson({
   geminiUserPrompt,
   geminiHistory = [],
   temperature = 0.2,
+  timeoutMs = OLLAMA_TIMEOUT_MS,
   preserveModelOrder = false,
   allowTextFallback = false
 }) {
@@ -138,6 +139,7 @@ export async function routeAiJson({
           prompt: ollamaPrompt,
           messages: ollamaMessages,
           temperature,
+          timeoutMs,
           allowTextFallback
         });
         if (data && typeof data === 'object') {

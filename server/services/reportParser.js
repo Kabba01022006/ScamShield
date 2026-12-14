@@ -1,15 +1,14 @@
 /**
  * reportParser.js
  *
- * Multi-format parser (.pdf, .json, .txt, .md) for ScamShield Threat Reports
+ * Multi-format parser (.json, .txt, .md) for ScamShield Threat Reports
  * and external incident reports. Extracts structured threat context,
  * suspect identifiers, and compromise vectors for the Recovery Co-Pilot.
  */
 
 import path from 'node:path';
-import { PDFParse } from 'pdf-parse';
 
-export const ALLOWED_REPORT_EXTENSIONS = new Set(['.pdf', '.json', '.txt', '.md']);
+export const ALLOWED_REPORT_EXTENSIONS = new Set(['.json', '.txt', '.md']);
 
 export function isSupportedReportFile(filename = '') {
   const ext = path.extname(String(filename || '')).toLowerCase();
@@ -73,24 +72,67 @@ function extractRiskAndVerdict(text = '', jsonObj = null) {
   };
 }
 
+export function normalizeAndDedupeIdentifiers(rawList = []) {
+  const cleaned = (Array.isArray(rawList) ? rawList : [])
+    .map((item) =>
+      String(item || '')
+        .trim()
+        .replace(/^[\[\(\s"'`]+/, '')
+        .replace(/[\]\)\s"'`,.;!?]+$/, '')
+    )
+    .filter(Boolean);
+
+  const unique = [];
+  for (const candidate of cleaned) {
+    if (!unique.some((u) => u.toLowerCase() === candidate.toLowerCase())) {
+      unique.push(candidate);
+    }
+  }
+
+  return unique.filter((item) => {
+    const lower = item.toLowerCase();
+    // Drop standalone apk token (e.g. "sbi-kyc-verify.apk") if a full URL containing it exists
+    if (/^[a-z0-9._-]+\.apk$/i.test(item)) {
+      const hasFullUrl = unique.some(
+        (other) => other !== item && /^https?:\/\//i.test(other) && other.toLowerCase().includes(lower)
+      );
+      if (hasFullUrl) return false;
+    }
+    // Drop bare 10-digit phone if a country-prefixed match with same 10 digits exists
+    if (/^\d{10}$/.test(item)) {
+      const hasPrefixed = unique.some(
+        (other) =>
+          other !== item &&
+          /^\+\d/.test(other) &&
+          other.replace(/\D/g, '').endsWith(item)
+      );
+      if (hasPrefixed) return false;
+    }
+    return true;
+  });
+}
+
 function extractSuspectIdentifiers(text = '', jsonObj = null) {
-  const ids = new Set();
-  const combined = [
+  const ids = [];
+  const rawCombined = [
     String(text || ''),
     jsonObj ? JSON.stringify(jsonObj) : ''
   ].join('\n');
 
+  // Strip Markdown link wrappers: [label](url) -> url
+  const combined = rawCombined.replace(/\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/gi, ' $2 ');
+
   // UPI handles (user@bank)
   const upiMatches = combined.match(/\b[a-z0-9._-]{2,}@[a-z0-9._-]{2,}\b/gi) || [];
   upiMatches.forEach((u) => {
-    if (!/\.(com|org|in|net)$/i.test(u)) ids.add(u);
+    if (!/\.(com|org|in|net)$/i.test(u)) ids.push(u);
   });
 
   // Telegram / social handles (@username)
   const handleMatches = combined.match(/(?:^|[\s(])(@[a-z0-9_]{3,32})\b/gi) || [];
   handleMatches.forEach((h) => {
     const clean = h.replace(/^[\s(]+/, '').trim();
-    if (clean.length >= 4) ids.add(clean);
+    if (clean.length >= 4) ids.push(clean);
   });
 
   // Phone numbers (+91-9876543210, +91 9876543210, 9876543210)
@@ -99,26 +141,27 @@ function extractSuspectIdentifiers(text = '', jsonObj = null) {
   phoneMatches.forEach((p) => {
     const clean = p.trim();
     if (clean === '9999999999' && isPromptInjection) return;
-    ids.add(clean);
+    ids.push(clean);
   });
 
-  // URLs (exclude official portals)
-  const urlMatches = combined.match(/https?:\/\/[^\s"'`,)]+/gi) || [];
+  // URLs (exclude official portals, strip trailing brackets/parens/punctuation)
+  const urlMatches = combined.match(/https?:\/\/[^\s"'`,()\[\]<>]+/gi) || [];
   urlMatches.forEach((u) => {
-    if (!/(cybercrime\.gov\.in|sancharsaathi\.gov\.in|uidai\.gov\.in|stopncii\.org|rbi\.org\.in)/i.test(u)) {
-      ids.add(u.trim());
+    const cleanUrl = u.replace(/[\]\).,;:!?]+$/, '').trim();
+    if (cleanUrl && !/(cybercrime\.gov\.in|sancharsaathi\.gov\.in|uidai\.gov\.in|stopncii\.org|rbi\.org\.in)/i.test(cleanUrl)) {
+      ids.push(cleanUrl);
     }
   });
 
   // APK package names (e.g., com.rto.echallan.apk)
   const apkMatches = combined.match(/\b[a-z0-9._-]+\.apk\b/gi) || [];
-  apkMatches.forEach((a) => ids.add(a.trim()));
+  apkMatches.forEach((a) => ids.push(a.trim()));
 
   // SMS Sender IDs (e.g., VM-TRAIKY, AD-HDFCBK)
   const senderMatches = combined.match(/\b[A-Z]{2}-[A-Z0-9]{4,10}\b/g) || [];
-  senderMatches.forEach((s) => ids.add(s.trim()));
+  senderMatches.forEach((s) => ids.push(s.trim()));
 
-  return Array.from(ids);
+  return normalizeAndDedupeIdentifiers(ids);
 }
 
 function extractCompromiseVectors(text = '', jsonObj = null) {
@@ -191,7 +234,7 @@ export async function extractTextFromUploadedFile(file) {
   }
   const ext = path.extname(String(file.originalname || '')).toLowerCase();
   if (!ALLOWED_REPORT_EXTENSIONS.has(ext)) {
-    throw new Error('Unsupported file type. Only .pdf, .json, .txt, and .md reports are supported.');
+    throw new Error('Unsupported file type. Only .json, .txt, and .md reports are supported.');
   }
 
   if (ext === '.json') {
@@ -205,30 +248,7 @@ export async function extractTextFromUploadedFile(file) {
     return { text: raw, jsonObj: parsed };
   }
 
-  if (ext === '.txt' || ext === '.md') {
-    return { text: file.buffer.toString('utf8'), jsonObj: null };
-  }
-
-  // .pdf
-  try {
-    const parser = new PDFParse({ data: file.buffer });
-    const result = await parser.getText();
-    await parser.destroy();
-    const extracted = String(result?.text || '').trim();
-    if (extracted) {
-      return { text: extracted, jsonObj: null };
-    }
-  } catch (err) {
-    console.warn('⚠️ PDFParse fallback triggered:', err.message);
-  }
-
-  // Fallback only if valid PDF header exists with minimal uncompressed text
-  const latinRaw = file.buffer.toString('latin1');
-  if (!latinRaw.startsWith('%PDF')) {
-    throw new Error('Uploaded .pdf file is invalid or corrupted.');
-  }
-  const latinText = latinRaw.replace(/[^\x20-\x7E\r\n]/g, ' ');
-  return { text: latinText, jsonObj: null };
+  return { text: file.buffer.toString('utf8'), jsonObj: null };
 }
 
 export async function parseUploadedReport(file) {

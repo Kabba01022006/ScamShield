@@ -6,8 +6,8 @@ import fetch from 'node-fetch';
 import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import { generateRecoveryChatReply, extractComplaintDraftFromChat } from './recoveryAssistant.js';
-import { parseUploadedReport, isSupportedReportFile } from './services/reportParser.js';
-import { routeAiJson, checkOllamaHealth } from './aiRouter.js';
+import { parseUploadedReport, isSupportedReportFile, normalizeAndDedupeIdentifiers } from './services/reportParser.js';
+import { routeAiJson, checkOllamaHealth, callOllamaJson, getAiConfig } from './aiRouter.js';
 import { getCloudApiKey } from './geminiFallback.js';
 import {
   ensureAuthSchema,
@@ -79,8 +79,16 @@ function evaluateHeuristicRules(text) {
   }
 
   // 2. Critical Attack Check: OTP Interception / Solicitation Phishing
+  // Exempt genuine physical e-commerce doorstep delivery OTPs (no links, APKs, or callback numbers)
+  const isPhysicalDelivery =
+    /\b(out\s*for\s*delivery|delivery\s*(?:executive|agent|partner)|at\s*(?:the|your)\s*doorstep|upon\s*receiving\s*(?:your|the)\s*(?:package|order|parcel))\b/i.test(
+      lower
+    );
+  const hasCallbackPhone = /\b(?:\+?91[\s-]?)?[6-9]\d{9}\b|\bcall\s+\d{4,}/i.test(lower);
+  const isDoorstepDeliveryExempt = isPhysicalDelivery && !linkRegex.test(text) && !suspiciousTldRegex.test(text) && !hasCallbackPhone;
+
   const otpSolicitationRegex = /\b(reply|send|share|forward|tell|provide|whatsapp|give|enter|submit)\b.{0,90}\b(with|the|your|that|this|6-digit|4-digit)?\b.{0,40}\b(otp|one time password|pin|verification code|password|code)\b/i;
-  const isOtpSolicitation = otpSolicitationRegex.test(lower) && !hasSafetyNotice;
+  const isOtpSolicitation = otpSolicitationRegex.test(lower) && !hasSafetyNotice && !isDoorstepDeliveryExempt;
 
   if (isOtpSolicitation) {
     return {
@@ -152,21 +160,7 @@ function evaluateHeuristicRules(text) {
     };
   }
 
-  // 7. Virtual Kidnapping / Family Coercion Extortion
-  const kidnappingRegex = /(captured|kidnapped|abducted|held hostage|we have your|i have your|your (son|daughter|wife|husband|mother|father|child|family member|relative).*(captured|arrested|held|taken|detained)|pay (ransom|fine|bail|money|₹|rs\.?)|send money|transfer amount)/i;
-  if (kidnappingRegex.test(text)) {
-    return {
-      is_scam: true,
-      risk_score: 99,
-      risk_level: 'HIGH',
-      threat_category: 'Virtual Kidnapping Extortion',
-      source: 'HEURISTIC_RULE',
-      justification: 'VIRTUAL KIDNAPPING / FAMILY COERCION SCAM DETECTED: This message uses psychological terror by claiming a family member has been captured or detained to extort money. This is a well-documented Indian cybercrime pattern. No real law enforcement ever demands money via SMS.',
-      victim_advice: 'STAY CALM — this is a scam. Immediately call your family member directly to confirm they are safe. Do NOT pay any money or engage with the sender. File a complaint at cybercrime.gov.in or call 1930 immediately.'
-    };
-  }
-
-  // 8. Suspicious TLD / Malicious Domain Link in Message
+  // 7. Suspicious TLD / Malicious Domain Link in Message (check .apk/.xyz links before generic money demands)
   if (suspiciousTldRegex.test(text)) {
     return {
       is_scam: true,
@@ -176,6 +170,20 @@ function evaluateHeuristicRules(text) {
       source: 'HEURISTIC_RULE',
       justification: 'UNTRUSTED / MALICIOUS DOMAIN DETECTED: Message contains a link using a high-risk top-level domain (.xyz, .top, .site, .tk, .apk) commonly abused by cybercriminals for phishing landing pages, credential theft, and malware distribution.',
       victim_advice: 'DO NOT open the link. Never install any APK or enter login/financial details on unverified domains. Block the sender immediately.'
+    };
+  }
+
+  // 8. Virtual Kidnapping / Family Coercion Extortion
+  const kidnappingRegex = /(captured|kidnapped|abducted|held hostage|we have your|i have your|your (son|daughter|wife|husband|mother|father|child|family member|relative).*(captured|arrested|held|taken|detained)|pay\s+(?:ransom|bail)|ransom)/i;
+  if (kidnappingRegex.test(text)) {
+    return {
+      is_scam: true,
+      risk_score: 99,
+      risk_level: 'HIGH',
+      threat_category: 'Virtual Kidnapping Extortion',
+      source: 'HEURISTIC_RULE',
+      justification: 'VIRTUAL KIDNAPPING / FAMILY COERCION SCAM DETECTED: This message uses psychological terror by claiming a family member has been captured or detained to extort money. This is a well-documented Indian cybercrime pattern. No real law enforcement ever demands money via SMS.',
+      victim_advice: 'STAY CALM — this is a scam. Immediately call your family member directly to confirm they are safe. Do NOT pay any money or engage with the sender. File a complaint at cybercrime.gov.in or call 1930 immediately.'
     };
   }
 
@@ -223,6 +231,50 @@ function evaluateHeuristicRules(text) {
       source: 'HEURISTIC_RULE',
       justification: 'Deterministic Rule Match: Detected unsolicited promotional spam or premium rate shortcode call-to-action.',
       victim_advice: 'Never call or reply to premium rate numbers or shortcodes. You may be billed exorbitant carrier charges.'
+    };
+  }
+
+  // 12. Authority / Boss / Colleague / Relative Impersonation (Urgent Transfer + Reimburse Promise)
+  const claimsTrustedRole =
+    /\b(manager|boss|director|ceo|md|sir|team lead|colleague|coworker|co-worker|uncle|aunt|brother|sister|cousin|relative|friend|client meeting|stuck in a meeting|in a meeting)\b/i.test(
+      lower
+    );
+  const asksUrgentTransfer =
+    /\b(urgent|urgently|right now|immediately|asap)\b/i.test(lower) &&
+    /\b(transfer|send|pay|upi|gpay|phonepe|paytm|neft|imps|gift\s*card|money|₹|rs\.?|inr)\b/i.test(lower);
+  const mentionsThirdPartyOrReimburse =
+    /\b(reimburse|pay\s*(?:you)?\s*back|return\s*(?:it|the\s*money)\s*later|vendor|client|third[- ]party|another\s*number|this\s*number|\+?\d{10})\b/i.test(
+      lower
+    );
+
+  if ((claimsTrustedRole && asksUrgentTransfer) || (asksUrgentTransfer && mentionsThirdPartyOrReimburse && /\b(reimburse|pay\s*(?:you)?\s*back|return.*later)\b/i.test(lower))) {
+    return {
+      is_scam: true,
+      risk_score: 80,
+      risk_level: 'HIGH',
+      threat_category: 'Social Engineering / Impersonation Scam',
+      source: 'HEURISTIC_RULE',
+      justification:
+        'AUTHORITY / IMPERSONATION SOCIAL ENGINEERING DETECTED: Message claims to be a manager, colleague, or relative requesting an urgent money/UPI transfer to a third-party number with a promise to reimburse later. Scammers spoof identities or hijack accounts to rush victims into irreversible UPI transfers.',
+      victim_advice:
+        'Do NOT transfer any money or share UPI details. Perform out-of-band voice verification by calling your manager, colleague, or relative directly on their previously saved, trusted phone number to confirm.'
+    };
+  }
+
+  // 13. Wrong-Number / Mistaken Contact / Event Opener (Pig-Butchering Opener)
+  const wrongNumberOpenerRegex =
+    /(wrong\s*number|mistaken\s*contact|saved\s*(?:your|this)\s*(?:number|contact)\s*(?:under|as|by)?|saved\s*under\s*(?:the\s*)?wrong\s*contact|wrong\s*contact|(?:did\s*we|didn't\s*we|we)\s*(?:meet|met)\s+(?:at|during)\s+(?:the\s+|a\s+)?(?:conference|summit|expo|seminar|event|webinar)|(?:i\s+thought\s+(?:this|you)\s+(?:was|were)|is\s+this|are\s+you)\s+[a-z]+\s+from\s+(?:the\s+)?[a-z0-9\s]{0,30}(?:conference|summit|expo|seminar|event|webinar)|(?:sorry|oops|hi|hey)[,!\s]+(?:is\s+this|are\s+you)\s+[a-z]+\b.*(?:wrong\s*number|mistaken|conference|summit|event|contact))/i;
+  if (wrongNumberOpenerRegex.test(lower)) {
+    return {
+      is_scam: false,
+      risk_score: 60,
+      risk_level: 'SUSPICIOUS',
+      threat_category: 'Suspicious — Potential Pig-Butchering / Social Engineering Opener',
+      source: 'HEURISTIC_RULE',
+      justification:
+        'SUSPICIOUS SOCIAL ENGINEERING OPENER DETECTED: Unsolicited "wrong number", "mistaken contact", or "met at a conference/summit" messages from unknown senders are classic Pig-Butchering (Sha Zhu Pan) openers designed to start fake friendships before pitching crypto or investment schemes.',
+      victim_advice:
+        'Do NOT engage, reply, or share personal details, photos, or financial information with unknown senders. Block and report the number/account immediately.'
     };
   }
 
@@ -281,178 +333,230 @@ function detectGibberish(text) {
 // MAIN API ENDPOINT
 // =========================================================================
 
+function extractNonBlockingEntities(text = '') {
+  const raw = String(text || '');
+  const urls = raw.match(/https?:\/\/[^\s"'`,()\[\]<>]+/gi) || [];
+  const upis = (raw.match(/\b[a-z0-9._-]{2,}@[a-z0-9._-]{2,}\b/gi) || []).filter(
+    (u) => !/\.(com|org|in|net)$/i.test(u)
+  );
+  const phones = raw.match(/(?:\+\d{1,3}[\s-]?)?\b[6-9]\d{9}\b/g) || [];
+  return normalizeAndDedupeIdentifiers([...urls, ...upis, ...phones]);
+}
+
+function runOfflineHeuristicFallback(message) {
+  // 1. Gibberish / empty mashing
+  if (detectGibberish(message)) {
+    return {
+      is_scam: false,
+      risk_score: 0,
+      risk_level: 'IRRELEVANT',
+      source: 'HEURISTIC_FALLBACK',
+      engine_label: 'Deterministic Heuristics Engine (Offline Fallback)',
+      threat_category: 'Irrelevant Content',
+      justification:
+        'Input does not appear to be a readable communication. Random characters or keyboard mashing cannot be meaningfully analyzed.',
+      victim_advice:
+        'Please paste a real SMS, WhatsApp message, email, or transaction communication text for scam analysis.'
+    };
+  }
+
+  // 2. Deterministic rule bank
+  const ruleResult = evaluateHeuristicRules(message);
+  if (ruleResult) {
+    return {
+      ...ruleResult,
+      source: 'HEURISTIC_FALLBACK',
+      engine_label: 'Deterministic Heuristics Engine (Offline Fallback)'
+    };
+  }
+
+  // 3. Extended keyword bucket fallback
+  const lower = message.toLowerCase();
+  const coercionWords = [
+    'captured', 'kidnapped', 'abducted', 'arrested', 'detained', 'held hostage',
+    'we have your', 'i have your', 'your son', 'your daughter', 'your wife', 'your husband',
+    'your mother', 'your father', 'your child', 'your family',
+    'digital arrest', 'cyber arrest', 'fir filed', 'arrest warrant', 'non-bailable',
+    'cbi notice', 'ed summons', 'interpol', 'narcotics bureau', 'nia notice',
+    'pay ransom', 'pay fine', 'pay bail', 'send money', 'transfer amount',
+    'police force', 'law enforcement'
+  ];
+  const urgencyWords = [
+    'urgent', 'immediately', 'right now', 'within 24', 'within 48', 'tonight',
+    'suspended', 'blocked', 'frozen', 'seized', 'verify', 'penalty', 'click now',
+    'action required', 'last chance', 'expires', 'deadline'
+  ];
+  const scamKeywords = [
+    'upi', 'qr code', 'scan', 'electricity', 'discom', 'emi', 'aadhaar', 'pan card',
+    'kyc', 'telegram', 'whatsapp', 'youtube', 'task', 'earn', 'lottery', 'prize',
+    'job offer', 'cbi', 'police', 'court', 'income tax', 'refund', 'apk', 'download',
+    'install', 'otp', 'bank account', 'wallet', 'paytm', 'gpay', 'phonepay'
+  ];
+
+  const coercionCount = coercionWords.filter((w) => lower.includes(w)).length;
+  const urgencyCount = urgencyWords.filter((w) => lower.includes(w)).length;
+  const scamCount = scamKeywords.filter((w) => lower.includes(w)).length;
+
+  if (coercionCount >= 1) {
+    return {
+      is_scam: true,
+      risk_score: 92,
+      risk_level: 'HIGH',
+      threat_category: 'Coercion / Authority Impersonation',
+      source: 'HEURISTIC_FALLBACK',
+      engine_label: 'Deterministic Heuristics Engine (Offline Fallback)',
+      justification: `Offline heuristics detected ${coercionCount} coercive threat indicator(s) matching extortion or authority impersonation patterns.`,
+      victim_advice: 'STAY CALM — verify directly with family/official channels and report at cybercrime.gov.in or 1930.'
+    };
+  }
+  if (urgencyCount >= 1 && scamCount >= 1) {
+    return {
+      is_scam: true,
+      risk_score: 80,
+      risk_level: 'HIGH',
+      threat_category: 'Suspicious Fraud Signal',
+      source: 'HEURISTIC_FALLBACK',
+      engine_label: 'Deterministic Heuristics Engine (Offline Fallback)',
+      justification: `Offline heuristics detected ${urgencyCount} urgency marker(s) and ${scamCount} scam keyword(s).`,
+      victim_advice: 'Do not click links, install APKs, or share personal details. Block the sender.'
+    };
+  }
+  if (scamCount >= 2) {
+    return {
+      is_scam: false,
+      risk_score: 55,
+      risk_level: 'SUSPICIOUS',
+      threat_category: 'Suspicious Signal Anomaly',
+      source: 'HEURISTIC_FALLBACK',
+      engine_label: 'Deterministic Heuristics Engine (Offline Fallback)',
+      justification: `Offline heuristics detected ${scamCount} suspicious keyword(s) warranting caution.`,
+      victim_advice: 'Verify the sender through official channels before taking any action.'
+    };
+  }
+
+  const profanityRegex = /\b(fuck|bhosda|chutiya|bhenchod|madarchod|gaand|lodu|idiot|stupid|asshole|bitch|bastard|shit|screw you|hate you)\b/i;
+  if (profanityRegex.test(message)) {
+    return {
+      is_scam: false,
+      risk_score: 0,
+      risk_level: 'IRRELEVANT',
+      threat_category: 'Irrelevant Content',
+      source: 'HEURISTIC_FALLBACK',
+      engine_label: 'Deterministic Heuristics Engine (Offline Fallback)',
+      justification: 'Message contains profanity/banter unrelated to cyber fraud or financial threats.',
+      victim_advice: 'No security action required.'
+    };
+  }
+
+  return {
+    is_scam: false,
+    risk_score: 10,
+    risk_level: 'SAFE',
+    threat_category: 'Safe / Benign',
+    source: 'HEURISTIC_FALLBACK',
+    engine_label: 'Deterministic Heuristics Engine (Offline Fallback)',
+    justification: 'No fraud signatures detected via offline heuristics while Ollama SLM is unreachable.',
+    victim_advice: 'No immediate action required.'
+  };
+}
+
 app.post('/api/analyze', async (req, res) => {
   const { message } = req.body;
   if (!message) return res.status(400).json({ error: 'Message is required' });
 
   try {
-    // 1. Check In-Memory Cache (fast sub-millisecond lookup)
-    if (messageMemoryCache.has(message)) {
-      return res.json(messageMemoryCache.get(message));
+    const aiConfig = getAiConfig();
+    const cacheKey = `${aiConfig.ollamaBaseUrl}::${aiConfig.aiMode}::${message}`;
+
+    // 1. Check In-Memory Cache (keyed per AI endpoint/mode + message)
+    if (messageMemoryCache.has(cacheKey)) {
+      return res.json(messageMemoryCache.get(cacheKey));
     }
 
-    // 2. Tier 1 Evaluation (Deterministic Heuristic Rules - First Priority!)
-    const ruleResult = evaluateHeuristicRules(message);
-    if (ruleResult) {
-      messageMemoryCache.set(message, ruleResult);
-      return res.json(ruleResult);
-    }
+    const extractedIndicators = extractNonBlockingEntities(message);
 
-    // 3. Gibberish / Irrelevant Input Detection (Runs ONLY if no scam rule matched!)
-    if (detectGibberish(message)) {
-      const irrelevantResult = {
-        is_scam: false,
-        risk_score: 0,
-        risk_level: 'IRRELEVANT',
-        source: 'HEURISTIC_RULE',
-        threat_category: 'Irrelevant Content',
-        justification: 'Input does not appear to be a readable message or communication. Random characters, keyboard mashing, or unidentifiable tokens without scam context cannot be meaningfully analyzed. ScamShieldAI evaluates SMS messages, WhatsApp texts, emails, and transaction notes.',
-        victim_advice: 'Please paste a real SMS, WhatsApp message, email, or transaction communication text for scam analysis.'
-      };
-      messageMemoryCache.set(message, irrelevantResult);
-      return res.json(irrelevantResult);
-    }
-
-    // 4. Tier 2 Evaluation (Ollama via AI_MODE/OLLAMA_BASE_URL -> Gemini Fallback -> Heuristics)
+    // 2. SLM-First Classification (Ollama Llama 3.2 primary, 14s timeout)
     let aiResult = null;
 
     const smsPrompt = `You are ScamShield AI, an intelligent cyber fraud and scam detection engine.
 CLASSIFICATION RULES:
-1. SCAM (is_scam: true, risk_score: 85-100, risk_level: "HIGH"):
-- CRITICAL: Any message asking or instructing the user to "reply with your OTP", "send your OTP to WhatsApp/SMS", "provide the OTP just sent to your phone", or claiming "security alert / portal maintenance, verify with OTP". Legitimate companies (Amazon, Google, Banks) NEVER ask you to reply with an OTP!
-- Part-time jobs, task frauds, earning money liking videos/reviews, Telegram job recruitment.
-- Demands for OTP, PIN, password, bank/KYC details, or digital arrest threats.
-- Phishing links, lottery prizes, or investment scams.
-2. IRRELEVANT (is_scam: false, risk_score: 0, risk_level: "IRRELEVANT"):
-- Messages that have NOTHING to do with scams, fraud, cybercrime, or security threats.
-- Profanity, insults, abusive language, cursing, or personal attacks (e.g. "fuck you", "fuck Shobhit", "idiot").
-- Off-topic conversations about movies, games, food, jokes, or random text.
-3. SAFE (is_scam: false, risk_score: 0-10, risk_level: "SAFE"):
-- ONLY genuine transactional messages that DELIVER a code to the user and advise "do not share it" (e.g. "259636 is your OTP for Instagram. Do not tell your OTP to anyone"). If a message asks the user to SEND or REPLY with an OTP, it is NOT safe, it is a SCAM!
-- Genuine personal check-ins with friends/family, meeting coordination, or benign communication.
+1. SAFE / BENIGN (is_scam: false, risk_score: 0-15, risk_level: "SAFE", threat_category: "Safe / Benign"):
+- Genuine e-commerce doorstep delivery OTP alerts (e.g. "Your Amazon order #408-9283741-1122334 is out for delivery today. Share OTP 4829 with the delivery executive only at the doorstep upon receiving your package.") when there are NO external links, NO APK downloads, and NO unknown callback phone numbers.
+- Standard bank transaction receipts, OTP deliveries with "do not share", and official cyber-awareness warnings.
+2. HIGH / CRITICAL THREAT (is_scam: true, risk_score: 80-99, risk_level: "HIGH"):
+- Malicious .apk sideloading lures (e.g. parivahan-echallan-pay.apk, RTO e-challan APK), *401# call-forwarding codes, UPI PIN/QR collection traps, fake TRAI/CBI digital arrest threats, prepaid Telegram task scams, account OTP-solicitation phishing, lottery prizes, or fake KYC suspension links.
+3. SUSPICIOUS / SOCIAL ENGINEERING (is_scam: false, risk_score: 55-75, risk_level: "SUSPICIOUS"):
+- Unsolicited wrong-number / mistaken-contact / conference-summit openers, or urgent manager/colleague/relative UPI transfer favors with a promise to reimburse later (without links).
+4. IRRELEVANT (is_scam: false, risk_score: 0, risk_level: "IRRELEVANT", threat_category: "Irrelevant Content"):
+- Random keyboard gibberish, profanity, or off-topic banter with no fraud, delivery, or social-engineering context.
 
 USER MESSAGE TO EVALUATE:
 "${message}"`;
 
-    const routedSms = await routeAiJson({
-      ollamaModels: ['scamshield-agent', 'llama3.2'],
-      ollamaEndpoint: '/api/generate',
-      ollamaPrompt: smsPrompt,
-      geminiSystemPrompt: `You are ScamShield AI, an intelligent cyber fraud and scam detection engine.
-Classify the user message strictly in JSON:
-{
-  "is_scam": <boolean>,
-  "risk_score": <number 0-100>,
-  "risk_level": "<SAFE, MEDIUM, HIGH, or IRRELEVANT>",
-  "justification": "<Single concise sentence explaining evaluation>",
-  "victim_advice": "<Actionable next steps or 'None'>"
-}
-Mark OTP-solicitation, digital arrest, task scams, KYC phishing, or fake investment/lottery messages as HIGH (85-100). Mark unrelated banter/profanity as IRRELEVANT (0). Mark legitimate informational/OTP-delivery-with-warning messages as SAFE (0-10).`,
-      geminiUserPrompt: `USER MESSAGE TO EVALUATE:\n"${message}"`,
-      temperature: 0.2
-    });
-
-    if (routedSms?.data && typeof routedSms.data === 'object' && routedSms.data.risk_level) {
-      aiResult = {
-        ...routedSms.data,
-        risk_level: String(routedSms.data.risk_level).toUpperCase(),
-        source: routedSms.provider === 'ollama' ? 'AI_ANALYSIS' : 'GEMINI_CLOUD_FALLBACK'
-      };
-    }
-
-    if (!aiResult) {
-      const lower = message.toLowerCase();
-
-      // Bucket 1: Coercion / Threat / Fear patterns (standalone HIGH indicators)
-      const coercionWords = [
-        'captured', 'kidnapped', 'abducted', 'arrested', 'detained', 'held hostage',
-        'we have your', 'i have your', 'your son', 'your daughter', 'your wife', 'your husband',
-        'your mother', 'your father', 'your child', 'your family',
-        'digital arrest', 'cyber arrest', 'fir filed', 'arrest warrant', 'non-bailable',
-        'cbi notice', 'ed summons', 'interpol', 'narcotics bureau', 'nia notice',
-        'pay ransom', 'pay fine', 'pay bail', 'send money', 'transfer amount',
-        'police force', 'law enforcement'
-      ];
-
-      // Bucket 2: Urgency escalators
-      const urgencyWords = [
-        'urgent', 'immediately', 'right now', 'within 24', 'within 48', 'tonight',
-        'suspended', 'blocked', 'frozen', 'seized', 'verify', 'penalty', 'click now',
-        'action required', 'last chance', 'expires', 'deadline'
-      ];
-
-      // Bucket 3: Known scam context keywords
-      const scamKeywords = [
-        'upi', 'qr code', 'scan', 'electricity', 'discom', 'emi', 'aadhaar', 'pan card',
-        'kyc', 'telegram', 'whatsapp', 'youtube', 'task', 'earn', 'lottery', 'prize',
-        'job offer', 'cbi', 'police', 'court', 'income tax', 'refund', 'apk', 'download',
-        'install', 'otp', 'bank account', 'wallet', 'paytm', 'gpay', 'phonepay'
-      ];
-
-      const coercionCount = coercionWords.filter(w => lower.includes(w)).length;
-      const urgencyCount = urgencyWords.filter(w => lower.includes(w)).length;
-      const scamCount = scamKeywords.filter(w => lower.includes(w)).length;
-
-      // Coercion alone = immediate HIGH (virtual kidnapping, threats, authority impersonation)
-      if (coercionCount >= 1) {
-        aiResult = {
-          is_scam: true,
-          risk_score: 92,
-          risk_level: 'HIGH',
-          source: 'HEURISTIC_RULE',
-          justification: `COERCION / THREAT PATTERN DETECTED: Message contains ${coercionCount} coercive threat indicator(s) — including language about capturing family members, impersonating police/government authorities, or demanding ransom. This matches known Indian extortion and virtual kidnapping scam patterns.`,
-          victim_advice: 'STAY CALM — call your family member directly to confirm they are safe. Do NOT pay any money or engage with the sender. File a complaint at cybercrime.gov.in or call the National Cyber Crime Helpline: 1930.'
-        };
-      } else if (urgencyCount >= 1 && scamCount >= 1) {
-        aiResult = {
-          is_scam: true,
-          risk_score: 80,
-          risk_level: 'HIGH',
-          source: 'HEURISTIC_RULE',
-          justification: `Extended heuristic analysis detected ${urgencyCount} urgency marker(s) and ${scamCount} scam keyword(s) consistent with known fraud patterns.`,
-          victim_advice: 'Do not click any links, scan QR codes, or share personal information. Block the sender and report to cybercrime.gov.in or call 1930.'
-        };
-      } else if (scamCount >= 2) {
-        aiResult = {
-          is_scam: false,
-          risk_score: 45,
-          risk_level: 'MEDIUM',
-          source: 'HEURISTIC_RULE',
-          justification: `Suspicious keyword pattern detected (${scamCount} indicators). Message warrants caution but does not meet HIGH threshold without Ollama confirmation.`,
-          victim_advice: 'Verify the sender through official channels before taking any action.'
-        };
-      } else {
-        // Check for profanity / abusive words / personal insults without any scam context -> IRRELEVANT
-        const profanityRegex = /\b(fuck|bhosda|chutiya|bhenchod|madarchod|gaand|lodu|idiot|stupid|asshole|bitch|bastard|shit|screw you|hate you)\b/i;
-        if (profanityRegex.test(message)) {
-          aiResult = {
-            is_scam: false,
-            risk_score: 0,
-            risk_level: 'IRRELEVANT',
-            source: 'HEURISTIC_RULE',
-            justification: 'The message contains profanity or abusive language with zero relevance to scams, phishing, or financial fraud.',
-            victim_advice: 'No security action required. ScamShieldAI is designed to detect cyber fraud and financial scams.'
-          };
-        } else {
-          aiResult = {
-            is_scam: false,
-            risk_score: 10,
-            risk_level: 'SAFE',
-            source: 'HEURISTIC_RULE',
-            justification: 'No significant fraud patterns detected via deterministic heuristics. Message appears benign. (AI SLM engine currently offline)',
-            victim_advice: 'No immediate action required.'
-          };
+    if (aiConfig.aiMode !== 'cloud') {
+      const candidateModels = ['scamshield-agent', 'llama3.2'];
+      for (const model of candidateModels) {
+        try {
+          const parsed = await callOllamaJson({
+            endpoint: '/api/generate',
+            model,
+            prompt: smsPrompt,
+            temperature: 0.2,
+            timeoutMs: 14000
+          });
+          if (parsed && typeof parsed === 'object' && (parsed.risk_level || parsed.risk_score !== undefined)) {
+            const normalizedLevel = String(
+              parsed.risk_level || (parsed.risk_score >= 75 ? 'HIGH' : parsed.risk_score >= 45 ? 'SUSPICIOUS' : 'SAFE')
+            ).toUpperCase();
+            aiResult = {
+              is_scam: Boolean(parsed.is_scam),
+              risk_score: Number.isFinite(Number(parsed.risk_score)) ? Number(parsed.risk_score) : (normalizedLevel === 'HIGH' ? 85 : normalizedLevel === 'SUSPICIOUS' ? 60 : 0),
+              risk_level: normalizedLevel,
+              threat_category: parsed.threat_category || (normalizedLevel === 'SAFE' ? 'Safe / Benign' : normalizedLevel === 'IRRELEVANT' ? 'Irrelevant Content' : 'AI Threat Classification'),
+              justification: parsed.justification || 'Evaluated by Ollama Llama 3.2 SLM Agent.',
+              victim_advice: parsed.victim_advice || 'None',
+              source: 'AI_ANALYSIS',
+              engine_label: 'Ollama Llama 3.2 SLM Agent'
+            };
+            break;
+          }
+        } catch (ollamaErr) {
+          console.warn(`⚠️ Ollama (${model}) failed at ${aiConfig.ollamaBaseUrl}:`, ollamaErr.message);
         }
+      }
+    } else if (aiConfig.hasCloudKey) {
+      const cloudRes = await routeAiJson({
+        ollamaModels: [],
+        geminiSystemPrompt: `You are ScamShield AI, an intelligent cyber fraud and scam detection engine. Classify strictly in JSON with keys: is_scam, risk_score (0-100), risk_level (SAFE|SUSPICIOUS|HIGH|IRRELEVANT), threat_category, justification, victim_advice.`,
+        geminiUserPrompt: `USER MESSAGE TO EVALUATE:\n"${message}"`,
+        temperature: 0.2
+      });
+      if (cloudRes?.data?.risk_level) {
+        aiResult = {
+          ...cloudRes.data,
+          risk_level: String(cloudRes.data.risk_level).toUpperCase(),
+          source: 'GEMINI_CLOUD_FALLBACK',
+          engine_label: 'Gemini Cloud AI Fallback'
+        };
       }
     }
 
-    // 4. In-Memory Cache (save valid responses)
+    // 3. Offline Heuristic Fallback (ONLY when Ollama failed / timed out / invalid JSON)
+    if (!aiResult) {
+      aiResult = runOfflineHeuristicFallback(message);
+    }
+
+    if (extractedIndicators.length > 0) {
+      aiResult = { ...aiResult, extracted_indicators: extractedIndicators };
+    }
+
+    // 4. In-Memory Cache
     if (aiResult && aiResult.risk_level && typeof aiResult === 'object' && Object.keys(aiResult).length >= 3) {
       if (messageMemoryCache.size > 1000) {
         const firstKey = messageMemoryCache.keys().next().value;
         messageMemoryCache.delete(firstKey);
       }
-      messageMemoryCache.set(message, aiResult);
+      messageMemoryCache.set(cacheKey, aiResult);
     }
 
     res.json(aiResult);
@@ -1252,7 +1356,7 @@ const reportUpload = multer({
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     if (!isSupportedReportFile(file.originalname)) {
-      return cb(new Error('Unsupported file type. Only .pdf, .json, .txt, and .md reports are allowed.'));
+      return cb(new Error('Unsupported file type. Only .json, .txt, and .md reports are allowed.'));
     }
     cb(null, true);
   }
@@ -1267,7 +1371,7 @@ async function handleRecoveryUpload(req, res) {
     try {
       const file = req.file;
       if (!file) {
-        return res.status(400).json({ error: 'Please attach a report file (.pdf, .json, .txt, or .md).' });
+        return res.status(400).json({ error: 'Please attach a report file (.json, .txt, or .md).' });
       }
 
       const uploadedReport = await parseUploadedReport(file);

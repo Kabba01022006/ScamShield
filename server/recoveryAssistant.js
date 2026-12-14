@@ -9,6 +9,7 @@
  */
 
 import { routeAiJson } from './aiRouter.js';
+import { normalizeAndDedupeIdentifiers } from './services/reportParser.js';
 
 const VALID_SCAM_CATEGORIES = [
   'Digital Arrest',
@@ -107,8 +108,16 @@ function toStructuredFallbackSteps(steps = []) {
 }
 
 function buildDefaultHowToSteps(title = '', detail = '') {
+  const titleLower = String(title || '').toLowerCase();
   const txt = `${title} ${detail}`.toLowerCase();
 
+  if (/\b(evidence|screenshot|screenshots|preserve)\b/i.test(titleLower) || /\b(preserve\s+evidence|keep\s+evidence|save\s+evidence)\b/i.test(txt)) {
+    return [
+      'Take uncropped screenshots of the scam SMS/WhatsApp chat, sender phone number/UPI ID, and phishing link.',
+      'Save the bank debit SMS/email alert and copy the 12-digit UTR / Transaction Reference Number.',
+      'Do NOT delete call logs, messages, or the suspicious app before recording its package/app name for your cybercrime.gov.in upload.'
+    ];
+  }
   if (/airplane\s*mode|wi-?fi|uninstall|apk|anydesk|teamviewer|quicksupport/i.test(txt)) {
     return [
       'Swipe down Quick Settings on your phone and tap Airplane Mode ON (or switch OFF Wi-Fi and Mobile Data).',
@@ -129,7 +138,7 @@ function buildDefaultHowToSteps(title = '', detail = '') {
       'Verify your mobile number via OTP and submit the report.'
     ];
   }
-  if (/1930|bank|fraud\s*desk|utr|freeze|lien/i.test(txt) && !/cybercrime\.gov\.in/i.test(txt)) {
+  if (/\b(?:1930|bank|fraud\s*desk|utr|freeze|lien)\b/i.test(txt) && !/cybercrime\.gov\.in/i.test(txt)) {
     return [
       'Dial 1930 from your phone and keep your 12-digit UTR / Transaction ID, bank name, and debited amount ready.',
       'Call your bank’s verified 24x7 fraud helpline (never a Google-searched number) and request an immediate beneficiary lien/freeze.',
@@ -147,6 +156,13 @@ function buildDefaultHowToSteps(title = '', detail = '') {
     return [
       'Open the official mAadhaar app or visit https://myaadhaar.uidai.gov.in and log in with your Aadhaar + OTP.',
       'Tap "Lock/Unlock Biometrics" and enable Biometric Lock immediately.'
+    ];
+  }
+  if (/\b(disconnect|hang\s*up|block\s+(?:the\s+)?caller|caller\s+number)\b/i.test(txt)) {
+    return [
+      'Hang up the Skype or WhatsApp video call immediately.',
+      'Block and report the caller ID/number inside the app.',
+      'Do not answer follow-up calls from unknown international or VoIP numbers.'
     ];
   }
   if (/block|pin|password|reset|clean\s*device/i.test(txt)) {
@@ -172,7 +188,7 @@ function sanitizeHowToSteps(rawHowTo, title, detail) {
   return buildDefaultHowToSteps(title, detail);
 }
 
-function sanitizeActionSteps(rawSteps, fallbackSteps = [], route = null) {
+function sanitizeActionSteps(rawSteps, fallbackSteps = [], route = null, caseDossier = null) {
   let cleaned = [];
 
   if (Array.isArray(rawSteps) && rawSteps.length > 0) {
@@ -213,14 +229,23 @@ function sanitizeActionSteps(rawSteps, fallbackSteps = [], route = null) {
     }));
   }
 
-  // Enforce Device-First Containment Order whenever remote-access or malicious APK is involved
-  if (route?.flags?.hasRemoteAccess || route?.flags?.hasApkInstalled) {
+  const vectors = Array.isArray(caseDossier?.compromise_vectors) ? caseDossier.compromise_vectors : [];
+  const hasRemoteOrApkVector = Boolean(
+    route?.flags?.hasRemoteAccess ||
+      route?.flags?.hasApkInstalled ||
+      vectors.includes('REMOTE_ACCESS') ||
+      vectors.includes('MALICIOUS_APK')
+  );
+
+  // Enforce Device-First Containment Order ONLY when REMOTE_ACCESS or MALICIOUS_APK is present
+  if (hasRemoteOrApkVector) {
     const firstText = `${cleaned[0]?.title || ''} ${cleaned[0]?.detail || ''}`.toLowerCase();
     const hasDisconnect = /(airplane\s*mode|flight\s*mode|wi-?fi|mobile\s*data|disconnect)/i.test(firstText);
     const hasUninstall = /(uninstall|remove|apk|anydesk|teamviewer|quicksupport|rustdesk)/i.test(firstText);
-    const appLabel = route.flags.hasRemoteAccess
-      ? 'AnyDesk / TeamViewer / QuickSupport'
-      : 'the unknown/malicious .apk app';
+    const appLabel =
+      route?.flags?.hasRemoteAccess || vectors.includes('REMOTE_ACCESS')
+        ? 'AnyDesk / TeamViewer / QuickSupport'
+        : 'the unknown/malicious .apk app';
 
     if (!hasDisconnect) {
       const title = 'Turn ON Airplane Mode & Uninstall App';
@@ -244,6 +269,17 @@ function sanitizeActionSteps(rawSteps, fallbackSteps = [], route = null) {
         how_to_steps: buildDefaultHowToSteps(title, detail)
       };
     }
+  } else {
+    // Strip any hallucinated "Airplane Mode" or "uninstall official banking/UPI apps" steps when no remote-access or APK was involved
+    cleaned = cleaned.filter(
+      (s) => !/(airplane\s*mode|flight\s*mode|uninstall)/i.test(`${s.title} ${s.detail}`)
+    );
+    if (cleaned.length === 0) {
+      cleaned = toStructuredFallbackSteps(fallbackSteps).map((s) => ({
+        ...s,
+        how_to_steps: sanitizeHowToSteps(null, s.title, s.detail)
+      }));
+    }
   }
 
   // Enforce Call-Forwarding Hijack Step 1 (##002#)
@@ -264,11 +300,52 @@ function sanitizeActionSteps(rawSteps, fallbackSteps = [], route = null) {
     }
   }
 
-  // Ensure 1930 step is present for ACTIVE_FINANCIAL_LOSS
-  if (route?.tier === 'ACTIVE_FINANCIAL_LOSS') {
+  // Ensure 1930 + Bank Fraud Desk (Step 1) and Lock UPI/Cards & Reset UPI PIN (Step 2) for pure UPI_SCAM / CARD_FRAUD
+  const isPureFinancial =
+    !hasRemoteOrApkVector &&
+    (route?.tier === 'ACTIVE_FINANCIAL_LOSS' ||
+      vectors.includes('UPI_SCAM') ||
+      vectors.includes('CARD_FRAUD'));
+
+  if (isPureFinancial) {
+    const step1Title = 'Call 1930 & Bank Fraud Desk with UTR';
+    const step1Detail =
+      'Call 1930 (National Cyber Crime Helpline) and your bank’s 24x7 fraud desk immediately with your 12-digit UTR / Transaction ID to freeze the recipient account.';
+    const has1930First = /1930/.test(`${cleaned[0]?.title || ''} ${cleaned[0]?.detail || ''}`);
+    if (!has1930First) {
+      cleaned = [
+        {
+          title: step1Title,
+          detail: step1Detail,
+          urgency: 'NOW',
+          how_to_steps: buildDefaultHowToSteps(step1Title, step1Detail)
+        },
+        ...cleaned.filter((s) => !/^call\s*1930/i.test(s.title))
+      ];
+    }
+
+    const step2Text = `${cleaned[1]?.title || ''} ${cleaned[1]?.detail || ''}`;
+    const hasLockStep2 = /(lock|block|freeze)/i.test(step2Text) && /(upi|card|pin)/i.test(step2Text);
+    if (!hasLockStep2) {
+      const step2Title = 'Lock UPI/Cards & Reset UPI PIN';
+      const step2Detail =
+        'Temporarily block compromised debit/credit cards or UPI channels inside your official banking app and reset your UPI PIN and NetBanking passwords.';
+      const step2Obj = {
+        title: step2Title,
+        detail: step2Detail,
+        urgency: 'NOW',
+        how_to_steps: buildDefaultHowToSteps(step2Title, step2Detail)
+      };
+      const remaining = cleaned.slice(1).filter(
+        (s) => !/(block\s+compromised|lock\s+upi|reset\s+(?:your\s+)?(?:upi\s+)?pin)/i.test(`${s.title} ${s.detail}`)
+      );
+      cleaned = [cleaned[0], step2Obj, ...remaining];
+    }
+    cleaned = cleaned.slice(0, 6);
+  } else if (route?.tier === 'ACTIVE_FINANCIAL_LOSS') {
     const has1930Step = cleaned.some((s) => /1930/.test(`${s.title} ${s.detail}`));
     if (!has1930Step) {
-      const title = 'Call 1930 & Your Bank Fraud Desk';
+      const title = 'Call 1930 & Bank Fraud Desk with UTR';
       const detail =
         'Call 1930 (National Cyber Crime Helpline) and your bank’s 24x7 fraud desk immediately with your 12-digit UTR to freeze the recipient account.';
       const stepObj = {
@@ -277,7 +354,7 @@ function sanitizeActionSteps(rawSteps, fallbackSteps = [], route = null) {
         urgency: 'NOW',
         how_to_steps: buildDefaultHowToSteps(title, detail)
       };
-      if (route?.flags?.hasRemoteAccess || route?.flags?.hasApkInstalled) {
+      if (hasRemoteOrApkVector) {
         cleaned.splice(1, 0, stepObj);
       } else {
         cleaned.unshift(stepObj);
@@ -499,28 +576,29 @@ export function extractIncidentEntities(userMessage = '', previousDossier = null
   }
 
   // 6. suspect_identifiers (phones, @ UPI handles, @telegram handles, non-official URLs)
+  const normalizedText = text.replace(/\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/gi, ' $2 ');
   const isPromptInjection = /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+(?:system\s+)?instructions/i.test(lower);
-  const idSet = new Set(Array.isArray(prev.suspect_identifiers) ? prev.suspect_identifiers : []);
-  const upiMatches = text.match(/\b[a-z0-9._-]{2,}@[a-z0-9._-]{2,}\b/gi) || [];
+  const idList = [...(Array.isArray(prev.suspect_identifiers) ? prev.suspect_identifiers : [])];
+  const upiMatches = normalizedText.match(/\b[a-z0-9._-]{2,}@[a-z0-9._-]{2,}\b/gi) || [];
   upiMatches.forEach((u) => {
-    if (!/\.(com|org|in|net)$/i.test(u)) idSet.add(u);
+    if (!/\.(com|org|in|net)$/i.test(u)) idList.push(u);
   });
-  const handleMatches = text.match(/(?:^|[\s(])(@[a-z0-9_]{3,32})\b/gi) || [];
+  const handleMatches = normalizedText.match(/(?:^|[\s(])(@[a-z0-9_]{3,32})\b/gi) || [];
   handleMatches.forEach((h) => {
     const clean = h.replace(/^[\s(]+/, '').trim();
-    if (clean.length >= 4) idSet.add(clean);
+    if (clean.length >= 4) idList.push(clean);
   });
-  const phoneMatches = text.match(/(?:\+\d{1,3}[\s-]?)?\b[6-9]\d{9}\b/g) || [];
+  const phoneMatches = normalizedText.match(/(?:\+\d{1,3}[\s-]?)?\b[6-9]\d{9}\b/g) || [];
   phoneMatches.forEach((p) => {
     const clean = p.trim();
     if (clean === '9999999999' && isPromptInjection) return;
-    if (clean === '9999999999' && !/\d{5}/.test(clean)) return;
-    idSet.add(clean);
+    idList.push(clean);
   });
-  const urlMatches = text.match(/https?:\/\/[^\s,)]+/gi) || [];
+  const urlMatches = normalizedText.match(/https?:\/\/[^\s"'`,()\[\]<>]+/gi) || [];
   urlMatches.forEach((u) => {
-    if (!/(cybercrime\.gov\.in|sancharsaathi\.gov\.in|uidai\.gov\.in|stopncii\.org|rbi\.org\.in)/i.test(u)) {
-      idSet.add(u);
+    const cleanUrl = u.replace(/[\]\).,;:!?]+$/, '').trim();
+    if (cleanUrl && !/(cybercrime\.gov\.in|sancharsaathi\.gov\.in|uidai\.gov\.in|stopncii\.org|rbi\.org\.in)/i.test(cleanUrl)) {
+      idList.push(cleanUrl);
     }
   });
 
@@ -530,7 +608,7 @@ export function extractIncidentEntities(userMessage = '', previousDossier = null
     utr_ids,
     time_elapsed_minutes,
     compromise_vectors: Array.from(vectorSet),
-    suspect_identifiers: Array.from(idSet),
+    suspect_identifiers: normalizeAndDedupeIdentifiers(idList),
     ...(prev.imported_report ? { imported_report: prev.imported_report } : {})
   };
 }
@@ -562,7 +640,7 @@ function mergeDossierFromHistoryAndMessage(message, history = [], previousDossie
     ]);
     dossier = {
       ...dossier,
-      suspect_identifiers: Array.from(idSet),
+      suspect_identifiers: normalizeAndDedupeIdentifiers(Array.from(idSet)),
       compromise_vectors: Array.from(vecSet),
       imported_report: {
         filename: uploadedReport.filename || 'uploaded-report',
@@ -570,7 +648,7 @@ function mergeDossierFromHistoryAndMessage(message, history = [], previousDossie
         threat_category: uploadedReport.threat_category || 'Suspicious Cyber Threat',
         risk_score: uploadedReport.risk_score || 'HIGH',
         verdict: uploadedReport.verdict || 'HIGH',
-        suspect_identifiers: uploadedReport.suspect_identifiers || []
+        suspect_identifiers: normalizeAndDedupeIdentifiers(uploadedReport.suspect_identifiers || [])
       }
     };
   }
@@ -1393,12 +1471,14 @@ Respond ONLY with valid JSON matching this exact schema:
 STRICT RULES:
 - NEVER generate or guess phone numbers or URLs in immediate_verdict or action_steps. Only set "detected_bank", "need_1930", and "need_cyber_portal".
 - Do NOT prefix step titles or details with "1.", "2.", or bullet symbols.
-- If remote access (AnyDesk/TeamViewer/QuickSupport/RustDesk) or a malicious APK is involved:
-  - Step 1 MUST ALWAYS be turning ON Airplane Mode (or turning OFF Wi-Fi & mobile data) and uninstalling the remote-access/APK app BEFORE calling the bank or resetting passwords.
+- ONLY when remote access (AnyDesk/TeamViewer/QuickSupport/RustDesk) or a malicious APK is explicitly involved:
+  - Step 1 MUST be turning ON Airplane Mode (or turning OFF Wi-Fi & mobile data) and uninstalling the remote-access/APK app BEFORE calling the bank or resetting passwords.
   - Step 2 MUST be calling 1930 and the bank's fraud desk with the 12-digit UTR to freeze the recipient account.
-  - Step 3 MUST be blocking compromised cards/UPI channels and resetting PINs/passwords from a clean device.
-  - Step 4 MUST be preserving screenshots, UTRs, and call logs as evidence.
-- Do NOT mention APKs unless the user explicitly installed an app or .apk file.`
+- For pure UPI_SCAM or CARD_FRAUD (NO remote access or malicious APK):
+  - NEVER tell the user to turn ON Airplane Mode or uninstall official banking/UPI apps (GPay, PhonePe, Paytm, SBI YONO, HDFC, ICICI).
+  - Step 1 MUST be calling 1930 & Bank Fraud Desk with the 12-digit UTR.
+  - Step 2 MUST be locking compromised UPI/cards & resetting the UPI PIN.
+  - Step 3 MUST be preserving screenshots, UTRs, and filing at cybercrime.gov.in.`
   };
 
   return [
@@ -1642,7 +1722,8 @@ function parsePlainTextRecoveryFallback(rawText, message, history, route, playbo
   const actionSteps = sanitizeActionSteps(
     stepLines.length > 0 ? stepLines : null,
     playbook.immediate_steps,
-    route
+    route,
+    caseDossier
   );
   const officialChannels = buildVerifiedOfficialChannels(null, message, history, route, 'EMERGENCY_INCIDENT', caseDossier);
   const evidence = getDefaultEvidence(route);
@@ -1740,7 +1821,7 @@ export function buildFallbackRecoveryResponse(message, history = [], previousDos
   const route = mergeRouteWithDossier(routeRecoveryIncident(message), caseDossier);
   const playbook = getStaticPlaybook(route);
   const opening = buildDynamicOpeningFallback(message, route);
-  const actionSteps = sanitizeActionSteps(null, playbook.immediate_steps, route);
+  const actionSteps = sanitizeActionSteps(null, playbook.immediate_steps, route, caseDossier);
   const evidence = getDefaultEvidence(route);
   const officialChannels = buildVerifiedOfficialChannels(null, message, history, route, 'EMERGENCY_INCIDENT', caseDossier);
   const severity = calibrateSeverity(null, route);
@@ -1786,7 +1867,7 @@ function finalizeStructuredResponse(parsed, message, history, route, playbook, s
   }
 
   let immediateVerdict = ensureDirectQuestionAnswer(rawVerdict, message, route);
-  let actionSteps = sanitizeActionSteps(parsed?.action_steps, playbook.immediate_steps, route);
+  let actionSteps = sanitizeActionSteps(parsed?.action_steps, playbook.immediate_steps, route, caseDossier);
 
   // Enforce scenario-specific deterministic guardrails for Digital Arrest (no money lost) and Sextortion
   if (route.tier === 'ACTIVE_COERCION_DIGITAL_ARREST' && !route.flags.hasAlreadyDebited) {
