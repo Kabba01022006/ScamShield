@@ -179,7 +179,9 @@ function parseRawEmail(rawInput) {
   let replyTo = '';
   const replyMatch = raw.match(/(?:^|\n)Reply-To:\s*([^\r\n]+)/i);
   if (replyMatch) {
-    const emailInside = replyMatch[1].match(/<([^>]+)>/);
+    const emailInside =
+      replyMatch[1].match(/<([^>]+)>/) ||
+      replyMatch[1].match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
     replyTo = emailInside ? emailInside[1].trim() : replyMatch[1].trim();
   }
 
@@ -545,7 +547,10 @@ export const AiScamAnalyzer = ({ onExportToReport }) => {
             replyTo: parsedRawEmail.replyTo,
             subject: parsedRawEmail.subject,
             body: parsedRawEmail.body,
-            headers: { spf: parsedRawEmail.spf },
+            headers: {
+              spf: parsedRawEmail.spf,
+              ...(parsedRawEmail.replyTo ? { 'reply-to': parsedRawEmail.replyTo } : {})
+            },
             attachments: parsedRawEmail.attachments
           };
 

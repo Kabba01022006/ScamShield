@@ -28,7 +28,7 @@ export function getAiConfig() {
   const rawMode = String(process.env.AI_MODE || 'auto').trim().toLowerCase();
   const aiMode = rawMode === 'local' || rawMode === 'cloud' ? rawMode : 'auto';
   const ollamaBaseUrl = sanitizeBaseUrl(
-    process.env.OLLAMA_BASE_URL || process.env.OLLAMA_HOST || 'http://localhost:11434'
+    process.env.OLLAMA_HOST || process.env.OLLAMA_BASE_URL || 'http://localhost:11434'
   );
   const localModel = String(process.env.LOCAL_MODEL || '').trim();
   const isVercel = Boolean(process.env.VERCEL);

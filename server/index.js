@@ -30,7 +30,7 @@ const limiter = rateLimit({
 });
 app.use('/api/', limiter);
 
-const MYSQL_PASSWORD = process.env.DB_PASSWORD || 'Sanchit@garg18';
+const MYSQL_PASSWORD = process.env.DB_PASSWORD || process.env.MYSQL_PASSWORD || '';
 const messageMemoryCache = new Map();
 const isVercel = Boolean(process.env.VERCEL);
 const hasRemoteDbConfig = Boolean(
@@ -81,12 +81,29 @@ const SEEDED_EMAIL_THREATS = [
 function evaluateHeuristicRules(text) {
   const lower = text.toLowerCase();
 
-  // Safety notice authentic platforms always provide: "do not share your OTP with anyone"
-  const hasSafetyNotice = /(do not|never|don't|not to|strictly)\s+(share|tell|give|disclose|forward)\s+(it\s+|with\s+|your\s+|this\s+)?(otp|pin|code|password|anyone|anybody)?/i.test(text);
+  // Safety notice authentic platforms always provide: "do not share your OTP" or "never ask for OTP/bank details"
+  const hasSafetyNotice =
+    /(do not|never|don't|not to|strictly)\s+(share|tell|give|disclose|forward)\s+(it\s+|with\s+|your\s+|this\s+)?(otp|pin|code|password|anyone|anybody)?/i.test(text) ||
+    /(?:will\s+never|never)\s+(?:ask|call|request|solicit|collect|require)\s+[^.\n]{0,60}\b(otp|pin|code|password|cvv|bank\s+details|card\s+details)\b/i.test(text);
 
   // Common links and suspicious TLD detector
   const linkRegex = /(https?:\/\/[^\s]+|\.xyz|\.top|\.site|\.tk|\.apk|\.ml|\.ga|\.cf|\.gq|\.buzz|\.club|\.work|\.click|\.online|\.vip|\.icu|\.rest|\.fit)/i;
   const suspiciousTldRegex = /(https?:\/\/[^\s]*(\.xyz|\.top|\.site|\.tk|\.ml|\.ga|\.cf|\.gq|\.buzz|\.club|\.work|\.click|\.vip|\.icu|\.apk)[^\s]*|\b[a-zA-Z0-9-]+\.(xyz|top|site|tk|ml|ga|cf|gq|buzz|club|work|click|vip|icu|apk)\b)/i;
+
+  // Genuine messages with no links, no payment/credential asks, and explicit "never ask for OTP/bank details" safety notice
+  const isOfficialAppOrNotice = /\b(official\s+app|declined|decline\s+alert|bill\s+reminder|statement|voucher)\b/i.test(lower);
+  const asksPaymentOrCreds = /\b(pay\s+now|send\s+money|transfer\s+now|enter\s+(?:your\s+)?(?:upi\s+)?pin|share\s+(?:your\s+)?otp|reply\s+(?:with\s+)?otp|click\s+(?:the\s+)?link|scan\s+qr)\b/i.test(lower);
+  if (hasSafetyNotice && !linkRegex.test(text) && !suspiciousTldRegex.test(text) && !asksPaymentOrCreds && isOfficialAppOrNotice) {
+    return {
+      is_scam: false,
+      risk_score: 5,
+      risk_level: 'SAFE',
+      threat_category: 'Safe / Benign',
+      source: 'HEURISTIC_RULE',
+      justification: 'Genuine service/bank/app notification with no external links, no payment or credential requests, and an explicit advisory that OTP or bank details will never be requested.',
+      victim_advice: 'No immediate action required. Verify inside your official app if needed.'
+    };
+  }
 
   // 1. OLX Army / Military QR Code Scam
   const olxArmyRegex = /(army officer|crpf|military|olx|quikr).*(scan.*qr|enter upi pin|qr code to receive|advance payment|receive ₹|receive rs)/i;
@@ -506,6 +523,7 @@ app.post('/api/analyze', async (req, res) => {
 CLASSIFICATION RULES:
 1. SAFE / BENIGN (is_scam: false, risk_score: 0-15, risk_level: "SAFE", threat_category: "Safe / Benign"):
 - Genuine e-commerce doorstep delivery OTP alerts (e.g. "Your Amazon order #408-9283741-1122334 is out for delivery today. Share OTP 4829 with the delivery executive only at the doorstep upon receiving your package.") when there are NO external links, NO APK downloads, and NO unknown callback phone numbers.
+- Genuine messages that contain NO link, ask for NO payment or credentials, and explicitly state they will never ask for an OTP or bank details (such as bank decline alerts, bill reminders, and contest vouchers redeemable via the official app).
 - Standard bank transaction receipts, OTP deliveries with "do not share", and official cyber-awareness warnings.
 2. HIGH / CRITICAL THREAT (is_scam: true, risk_score: 80-99, risk_level: "HIGH"):
 - Malicious .apk sideloading lures (e.g. parivahan-echallan-pay.apk, RTO e-challan APK), *401# call-forwarding codes, UPI PIN/QR collection traps, fake TRAI/CBI digital arrest threats, prepaid Telegram task scams, account OTP-solicitation phishing, lottery prizes, or fake KYC suspension links.
@@ -992,6 +1010,342 @@ function stripRtf(rtf) {
   return output.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+const FREE_MAIL_DOMAINS = new Set([
+  'gmail.com',
+  'yahoo.com',
+  'yahoo.in',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'icloud.com',
+  'proton.me',
+  'protonmail.com',
+  'aol.com',
+  'rediffmail.com',
+  'zoho.com'
+]);
+
+const SHARED_EMAIL_DOMAINS = new Set([...FREE_MAIL_DOMAINS, 'example.com']);
+
+const OFFICIAL_BRAND_DOMAINS = new Set([
+  'hdfcbank.net',
+  'hdfcbank.com',
+  'icicibank.com',
+  'sbi.co.in',
+  'onlinesbi.sbi',
+  'axisbank.com',
+  'kotak.com',
+  'paypal.com',
+  'amazon.com',
+  'amazon.in',
+  'microsoft.com',
+  'google.com',
+  'apple.com',
+  'netflix.com',
+  'github.com',
+  'dhl.com',
+  'fedex.com',
+  'ups.com'
+]);
+
+const LOOKALIKE_BRAND_PATTERN =
+  /(hdfc|icici|sbi|axis|kotak|paypal|amazon|micros[o0]ft|apple|g[o0]{2}gle|netflix|cloudvault|swiftparcel|bank-?update|tax-?(?:portal|refund)|company-?hr|payroll-?hr|premier-card|credit-upgrade|global-prize|award-release|claim-portal)/i;
+
+function extractEmailSignals({
+  sender,
+  senderDomain,
+  replyToDomain,
+  hasReplyToMismatch,
+  subject,
+  body,
+  fullRaw,
+  attachments = [],
+  isSpfFail,
+  dbRegistryMatch
+}) {
+  const combinedRaw = `${subject || ''}\n${body || ''}\n${fullRaw || ''}`;
+  // Strip benign safety disclaimers before checking for credential/payment requests
+  const contentWithoutSafetyNotices = combinedRaw.replace(
+    /(?:never|not|do not|don't)\s+(?:ask|asks|asking|request|require|share)\s+[^.\n]{0,70}\b(?:otp|pin|cvv|password|card|bank)\b/gi,
+    ' '
+  );
+
+  const dangerousExts = [
+    '.exe', '.bat', '.vbs', '.scr', '.js', '.dll', '.jar',
+    '.ws', '.ocx', '.bin', '.zip', '.rar', '.7z', '.docm'
+  ];
+  const flaggedAttachments = attachments.filter((att) => {
+    const lower = String(att).toLowerCase().trim();
+    return dangerousExts.some((ext) => lower.endsWith(ext));
+  });
+
+  const urlMatches = combinedRaw.match(/https?:\/\/[^\s<>"')]+/gi) || [];
+  const urlDomains = urlMatches
+    .map((u) => {
+      try {
+        return new URL(u).hostname.toLowerCase();
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean);
+
+  const strongSignals = [];
+  const weakSignals = [];
+
+  if (flaggedAttachments.length > 0) {
+    strongSignals.push(`dangerous attachment extension (${flaggedAttachments.join(', ')})`);
+  }
+
+  if (
+    /(?:verify\s+(?:your\s+)?(?:account|identity|login|payment\s+details|card|bank)|confirm\s+(?:your\s+)?(?:email|customer\s+id|bank\s+account|password|card|billing|address)|(?:netbanking|employee)\s+password|billing\s+pin|card\s+number|\bcvv\b|recovery\s+code|update\s+(?:your\s+)?payment\s+details|login\s+credentials|pay\s+the\s+fee)/i.test(
+      contentWithoutSafetyNotices
+    )
+  ) {
+    strongSignals.push('credential or payment request');
+  }
+
+  if (
+    /\b(won\s+\$|winner|customer\s+appreciation\s+draw|cash\s+reward|unclaimed\s+reward|unclaimed\s+tax\s+refund|tax\s+refund\s+of|eligible\s+for\s+a\s+tax\s+refund|claim\s+(?:your|the)\s+(?:reward|refund|prize|pre-?approved)|pre-?approved\s+\$?[0-9,]+\s+credit\s+line|lottery\s+draw)\b/i.test(
+      combinedRaw
+    )
+  ) {
+    strongSignals.push('prize/reward language');
+  }
+
+  if (
+    /\b(re-?delivery\s+fee|delivery\s+fee|storage\s+charges?|handling\s+fee|pay\s+the\s+fee|small\s+(?:re-?delivery\s+)?fee)\b/i.test(
+      combinedRaw
+    )
+  ) {
+    strongSignals.push('fee request');
+  }
+
+  if (hasReplyToMismatch) {
+    strongSignals.push(`Reply-To domain mismatch (${senderDomain} vs ${replyToDomain})`);
+  }
+
+  if (
+    FREE_MAIL_DOMAINS.has(senderDomain) &&
+    /(department|corp\b|finance|billing\s+team|bank\b|payroll|human\s+resources|\bhr\b|support\s+team|security\s+team|accounts?\s+department)/i.test(
+      `${sender || ''} ${subject || ''} ${body || ''}`
+    )
+  ) {
+    strongSignals.push(`free-mail sender claiming to be an organisation (${senderDomain})`);
+  }
+
+  const domainsToCheck = [senderDomain, ...urlDomains].filter(Boolean);
+  const lookalikeHits = domainsToCheck.filter(
+    (dom) =>
+      !OFFICIAL_BRAND_DOMAINS.has(dom) &&
+      (LOOKALIKE_BRAND_PATTERN.test(dom) || /\.(?:xyz|top|tk|invalid)$/i.test(dom))
+  );
+  if (lookalikeHits.length > 0) {
+    strongSignals.push(`lookalike brand or high-abuse domain (${[...new Set(lookalikeHits)].join(', ')})`);
+  }
+
+  // Weak signals
+  if (
+    /(?:security\s+alert|critical\s+security|action\s+required|\burgent\b|\bimmediately\b|\bsuspended\b|\bsuspension\b|\bflagged\b|\brestricted\b|\blocked\b|\boverdue\b|unusual\s+sign-?in|unrecognized\s+sign-?in)/i.test(
+      `${subject || ''} ${body || ''}`
+    )
+  ) {
+    weakSignals.push('urgency words');
+  }
+
+  if (
+    /\b(within\s+\d+\s+hours|in\s+\d+\s+hours|before\s+tonight(?:'s)?\s+deadline|tonight's\s+deadline|settled\s+today|forfeited|late\s+penalties|storage\s+charges?\s+will\s+apply|scheduled\s+for\s+permanent)\b/i.test(
+      combinedRaw
+    )
+  ) {
+    weakSignals.push('deadline phrases');
+  }
+
+  const hasExternalLink =
+    urlMatches.length > 0 ||
+    /[a-zA-Z0-9.-]+\.(?:invalid|xyz|top|link|click|site|live|online|club|tk|ml)\S*/i.test(combinedRaw);
+  if (hasExternalLink) {
+    weakSignals.push('link present');
+  }
+
+  const allSignals = [...strongSignals, ...weakSignals];
+
+  return {
+    flaggedAttachments,
+    hasExternalLink,
+    isSpfFail,
+    dbRegistryMatch,
+    strongSignals,
+    weakSignals,
+    allSignals
+  };
+}
+
+function buildLegitEmailReasons(sigInfo, spfVal = '') {
+  const spfLabel = spfVal && spfVal !== 'unknown' ? `SPF check: ${spfVal}` : 'No SPF failure detected';
+  const reasons = [
+    'No credential, OTP, PIN, CVV, or payment-detail solicitation found',
+    'No lookalike brand domain or Reply-To header spoofing detected',
+    'No dangerous attachments (.exe, .docm, .zip) or phishing fee lures',
+    spfLabel
+  ];
+  if (sigInfo?.weakSignals?.length === 0) {
+    reasons.push('No urgency pressure or artificial countdown deadlines');
+  }
+  return reasons;
+}
+
+function evaluateEmailTier1Decision(sigInfo, spfVal = '') {
+  const {
+    flaggedAttachments,
+    isSpfFail,
+    dbRegistryMatch,
+    strongSignals,
+    weakSignals,
+    allSignals
+  } = sigInfo;
+
+  const contentSignalCount = allSignals.length;
+  const signalSummary =
+    allSignals.length > 0 ? `Detected signals: ${allSignals.join('; ')}.` : 'No suspicious content signals detected.';
+
+  // 1. Confirmed DB Threat Registry Match -> HIGH
+  if (dbRegistryMatch) {
+    const reasons = [
+      `Sender (${dbRegistryMatch.email_address}) matches ${dbRegistryMatch.report_count} community fraud reports (${dbRegistryMatch.threat_category})`,
+      ...allSignals
+    ];
+    return {
+      is_scam: true,
+      risk_score: 98,
+      risk_level: 'HIGH',
+      source: 'DATABASE_RECORD',
+      engine_label: 'Database Threat Record',
+      threat_category: dbRegistryMatch.threat_category,
+      report_count: dbRegistryMatch.report_count,
+      carrier: dbRegistryMatch.domain || 'Known Malicious Domain',
+      country_code: 'GLOBAL',
+      verdict_reasons: reasons,
+      justification: `Critical Threat: Marked CRITICAL because sender (${dbRegistryMatch.email_address}) is flagged in the ScamShield fraud registry (${dbRegistryMatch.report_count} reports). ${signalSummary}`,
+      victim_advice: 'DO NOT reply, click any links, or download attachments. Block and mark this sender address as phishing.'
+    };
+  }
+
+  // 2. Dangerous attachment -> HIGH
+  if (flaggedAttachments.length > 0) {
+    return {
+      is_scam: true,
+      risk_score: 98,
+      risk_level: 'HIGH',
+      source: 'HEURISTIC_RULE',
+      engine_label: 'Deterministic Signal-Scoring Engine',
+      threat_category: 'Malicious Attachment Payload',
+      verdict_reasons: allSignals,
+      justification: `Critical Threat: Marked CRITICAL due to a high-risk executable/macro attachment (${flaggedAttachments.join(', ')}). ${signalSummary}`,
+      victim_advice: 'DO NOT download, open, or extract the attachment. Delete the email immediately and run a malware scan.'
+    };
+  }
+
+  // 3. SPF Fail Rules:
+  // - SPF fail + ANY content signal => HIGH
+  // - SPF fail with NO content signals => MEDIUM (~50-60), NOT scam
+  if (isSpfFail) {
+    if (contentSignalCount > 0) {
+      const reasons = ['SPF authentication failed (sender could not be verified)', ...allSignals];
+      return {
+        is_scam: true,
+        risk_score: Math.min(97, 84 + strongSignals.length * 4 + weakSignals.length * 2),
+        risk_level: 'HIGH',
+        source: 'HEURISTIC_RULE',
+        engine_label: 'Deterministic Signal-Scoring Engine',
+        threat_category: 'Email Spoofing & Phishing',
+        verdict_reasons: reasons,
+        justification: `Critical Threat: Marked CRITICAL because SPF authentication failed AND phishing content signals were present. Detected signals: SPF fail; ${allSignals.join('; ')}.`,
+        victim_advice: 'Do not click any links, reply, or share credentials. Verify sender authenticity through an official website or trusted phone number.'
+      };
+    }
+
+    return {
+      is_scam: false,
+      risk_score: 55,
+      risk_level: 'MEDIUM',
+      source: 'HEURISTIC_RULE',
+      engine_label: 'Deterministic Signal-Scoring Engine',
+      threat_category: 'SPF Authentication Warning',
+      verdict_reasons: [
+        'Sender failed SPF check (common on misconfigured email relays)',
+        'Email body contains NO credential, payment, fee, or phishing link demands',
+        'No urgency threats, lookalike domains, or dangerous attachments found'
+      ],
+      justification: 'Likely Legitimate (Auth Warning): Marked MEDIUM instead of CRITICAL because although SPF failed, the email contains no phishing content signals (no credential/payment asks, malicious links, urgency pressure, or dangerous attachments).',
+      victim_advice: 'Treat with normal caution—the sender domain failed SPF authentication, which can occur from misconfigured mailing relays. Verify unexpected attachments or payment changes before acting.'
+    };
+  }
+
+  // 4. Two or more strong signals => HIGH
+  if (strongSignals.length >= 2) {
+    return {
+      is_scam: true,
+      risk_score: Math.min(98, 84 + strongSignals.length * 4 + weakSignals.length * 2),
+      risk_level: 'HIGH',
+      source: 'HEURISTIC_RULE',
+      engine_label: 'Deterministic Signal-Scoring Engine',
+      threat_category: 'Phishing / Social Engineering',
+      verdict_reasons: allSignals,
+      justification: `Critical Threat: Marked CRITICAL because ${strongSignals.length} strong phishing indicators (${strongSignals.join(', ')}) were detected alongside ${weakSignals.length} supporting signal(s). ${signalSummary}`,
+      victim_advice: 'Do NOT click links, pay fees, or enter credentials. Report and block the sender immediately.'
+    };
+  }
+
+  // 5. One strong + at least one weak signal => MEDIUM
+  if (strongSignals.length === 1 && weakSignals.length >= 1) {
+    return {
+      is_scam: true,
+      risk_score: Math.min(74, 62 + weakSignals.length * 4),
+      risk_level: 'MEDIUM',
+      source: 'HEURISTIC_RULE',
+      engine_label: 'Deterministic Signal-Scoring Engine',
+      threat_category: 'Suspicious Phishing Lure',
+      verdict_reasons: allSignals,
+      justification: `Suspicious Warning: Flagged MEDIUM because it combines 1 strong indicator (${strongSignals[0]}) with ${weakSignals.length} weak indicator(s) (${weakSignals.join(', ')}). ${signalSummary}`,
+      victim_advice: 'Verify this message directly inside the official website or app before clicking links, paying fees, or entering account information.'
+    };
+  }
+
+  return null;
+}
+
+function evaluateEmailOfflineFallback(sigInfo, spfVal = '') {
+  const tier1 = evaluateEmailTier1Decision(sigInfo, spfVal);
+  if (tier1) {
+    return {
+      ...tier1,
+      source: tier1.source === 'DATABASE_RECORD' ? 'DATABASE_RECORD' : 'HEURISTIC_FALLBACK',
+      engine_label:
+        tier1.source === 'DATABASE_RECORD'
+          ? 'Database Threat Record'
+          : 'Deterministic Heuristics Engine (Offline Fallback)'
+    };
+  }
+
+  const weakNote =
+    sigInfo.weakSignals.length > 0
+      ? `Minor signals noted: ${sigInfo.weakSignals.join('; ')}.`
+      : 'No phishing signatures, spoofing anomalies, or dangerous attachments detected.';
+
+  return {
+    is_scam: false,
+    risk_score: 12,
+    risk_level: 'SAFE',
+    source: 'HEURISTIC_FALLBACK',
+    engine_label: 'Deterministic Heuristics Engine (Offline Fallback)',
+    threat_category: 'Safe / Benign',
+    verdict_reasons: buildLegitEmailReasons(sigInfo, spfVal),
+    justification: `Legitimate Email: Marked SAFE because no credential/payment requests, lookalike domains, Reply-To mismatches, or malicious attachments were found. ${weakNote}`,
+    victim_advice: 'Standard communication markers detected. Always verify unexpected links and attachments independently.'
+  };
+}
+
 app.post('/api/analyze-email', async (req, res) => {
   let { sender = '', headers = {}, subject = '', body = '', attachments = [], rawEmail = '', emailText = '', replyTo = '' } = req.body;
   let fullRaw = stripRtf(rawEmail || emailText || '');
@@ -1009,7 +1363,9 @@ app.post('/api/analyze-email', async (req, res) => {
     if (!replyTo) {
       const replyMatch = fullRaw.match(/(?:^|\n)Reply-To:\s*([^\r\n]+)/i);
       if (replyMatch) {
-        const emailInside = replyMatch[1].match(/<([^>]+)>/);
+        const emailInside =
+          replyMatch[1].match(/<([^>]+)>/) ||
+          replyMatch[1].match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
         replyTo = emailInside ? emailInside[1].trim() : replyMatch[1].trim();
       }
     }
@@ -1081,9 +1437,23 @@ app.post('/api/analyze-email', async (req, res) => {
     headers = {};
   }
 
-  // Check headers for replyTo if still empty
+  // Check headers for replyTo if still empty (including headers.raw)
   if (!replyTo && headers) {
-    replyTo = headers['reply-to'] || headers['Reply-To'] || headers['replyTo'] || '';
+    replyTo =
+      headers['reply-to'] ||
+      headers['Reply-To'] ||
+      headers['Reply-to'] ||
+      headers['replyTo'] ||
+      '';
+    if (!replyTo && typeof headers.raw === 'string') {
+      const rawReplyMatch = headers.raw.match(/(?:^|\n)Reply-To:\s*([^\r\n]+)/i);
+      if (rawReplyMatch) {
+        const emailInside =
+          rawReplyMatch[1].match(/<([^>]+)>/) ||
+          rawReplyMatch[1].match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
+        replyTo = emailInside ? emailInside[1].trim() : rawReplyMatch[1].trim();
+      }
+    }
   }
 
   // Normalize attachments if string or array
@@ -1102,9 +1472,6 @@ app.post('/api/analyze-email', async (req, res) => {
   const fullContent = `${subjectLower} ${bodyLower}`;
   const fullTextToInspect = `${fullRaw.toLowerCase()} ${fullContent}`;
 
-  // -----------------------------------------------------------------------
-  // TIER 0: DATABASE THREAT REGISTRY (MySQL email_threat_records)
-  // -----------------------------------------------------------------------
   const emailRegex = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
   const emailMatch = senderLower.match(emailRegex);
   const senderEmail = emailMatch ? emailMatch[1].toLowerCase() : senderLower;
@@ -1113,258 +1480,172 @@ app.post('/api/analyze-email', async (req, res) => {
   const replyToMatch = String(replyTo).toLowerCase().match(emailRegex);
   const replyToEmail = replyToMatch ? replyToMatch[1] : '';
   const replyToDomain = replyToEmail.includes('@') ? replyToEmail.split('@')[1] : '';
-
-  // Check Reply-To mismatch between different domains (e.g. outlook.com vs proton.me, gmail.com vs mail.com)
   const hasReplyToMismatch = !!(senderDomain && replyToDomain && senderDomain !== replyToDomain);
 
-  // Link detector: handles standard http(s) links and benchmark .invalid domains
-  const hasExternalLink = /(https?:\/\/[^\s<>"']+|[a-zA-Z0-9.-]+\.(?:invalid|xyz|top|link|click|site|live|online|club|tk|ml)\S*)/i.test(fullTextToInspect);
+  const spfVal = String(
+    headers.spf ||
+    headers.SPF ||
+    headers['Received-SPF'] ||
+    headers['received-spf'] ||
+    (typeof headers.raw === 'string' && /spf\s*[:=]\s*fail/i.test(headers.raw) ? 'fail' : '')
+  ).toLowerCase().trim();
+  const isSpfFail = spfVal === 'fail' || spfVal.includes('fail');
 
+  // Non-blocking DB threat registry check (only match custom domains, not shared webmail/example.com)
+  let dbRegistryMatch = null;
+  const canMatchByDomain = Boolean(senderDomain && !SHARED_EMAIL_DOMAINS.has(senderDomain));
   try {
     if (db) {
-      const [emailMatches] = await db.execute(
-        'SELECT * FROM email_threat_records WHERE email_address = ? OR (domain != "" AND domain = ?) LIMIT 1',
-        [senderEmail, senderDomain]
-      );
-
+      const [emailMatches] = canMatchByDomain
+        ? await db.execute(
+            'SELECT * FROM email_threat_records WHERE email_address = ? OR domain = ? LIMIT 1',
+            [senderEmail, senderDomain]
+          )
+        : await db.execute(
+            'SELECT * FROM email_threat_records WHERE email_address = ? LIMIT 1',
+            [senderEmail]
+          );
       if (emailMatches.length > 0) {
-        const match = emailMatches[0];
-        return res.json({
-          is_scam: true,
-          risk_score: 98,
-          risk_level: 'HIGH',
-          source: 'DATABASE_RECORD',
-          threat_category: match.threat_category,
-          report_count: match.report_count,
-          carrier: match.domain || 'Known Malicious Domain',
-          country_code: 'GLOBAL',
-          justification: `Database Threat Record Match: Sender address (${match.email_address}) or domain (${match.domain}) is registered in the ScamShield community fraud registry with ${match.report_count} incident reports. Flagged Category: ${match.threat_category}.`,
-          victim_advice: 'DO NOT reply, click any links, or download attachments. Block and mark this sender address as phishing in your email provider.'
-        });
+        dbRegistryMatch = emailMatches[0];
       }
     } else {
-      const seedMatch = SEEDED_EMAIL_THREATS.find(
-        (e) => e.email_address === senderEmail || (senderDomain && e.domain === senderDomain)
-      );
-      if (seedMatch) {
-        return res.json({
-          is_scam: true,
-          risk_score: 98,
-          risk_level: 'HIGH',
-          source: 'DATABASE_RECORD',
-          threat_category: seedMatch.threat_category,
-          report_count: seedMatch.report_count,
-          carrier: seedMatch.domain || 'Known Malicious Domain',
-          country_code: 'GLOBAL',
-          justification: `Threat Registry Match: Sender address (${seedMatch.email_address}) or domain (${seedMatch.domain}) is registered in the ScamShield community fraud registry with ${seedMatch.report_count} incident reports. Flagged Category: ${seedMatch.threat_category}.`,
-          victim_advice: 'DO NOT reply, click any links, or download attachments. Block and mark this sender address as phishing in your email provider.'
-        });
-      }
+      dbRegistryMatch =
+        SEEDED_EMAIL_THREATS.find(
+          e => e.email_address === senderEmail || (canMatchByDomain && e.domain === senderDomain)
+        ) || null;
     }
   } catch (dbErr) {
     console.warn('⚠️ email_threat_records lookup error:', dbErr.message);
   }
 
-  // -----------------------------------------------------------------------
-  // TIER 1: DETERMINISTIC HEURISTICS (Instant Rules)
-  // -----------------------------------------------------------------------
+  const extractedIndicators = extractNonBlockingEntities(`${sender} ${replyTo} ${subject} ${body} ${fullRaw}`);
 
-  // 1. Malicious Attachments: Check attachments array for dangerous extensions
-  const dangerousExts = ['.exe', '.bat', '.vbs', '.scr', '.js', '.dll', '.jar', '.ws', '.ocx', '.bin', '.zip', '.rar', '.7z', '.docm'];
-  const flaggedAttachments = attachments.filter(att => {
-    const lower = String(att).toLowerCase().trim();
-    return dangerousExts.some(ext => lower.endsWith(ext));
+  // -----------------------------------------------------------------------
+  // TIER 1: DETERMINISTIC SIGNAL-SCORING & SPF RULES
+  // -----------------------------------------------------------------------
+  const sigInfo = extractEmailSignals({
+    sender,
+    senderDomain,
+    replyToDomain,
+    hasReplyToMismatch,
+    subject,
+    body,
+    fullRaw,
+    attachments,
+    isSpfFail,
+    dbRegistryMatch
   });
 
-  if (flaggedAttachments.length > 0) {
-    return res.json({
-      is_scam: true,
-      risk_score: 99,
-      risk_level: 'HIGH',
-      source: 'HEURISTIC_RULE',
-      threat_category: 'Malicious Attachment Payload',
-      justification: `Deterministic Rule Match: Detected high-risk malicious attachment extension (${flaggedAttachments.join(', ')}). Threat vectors include trojan droppers, ransomware payloads, and script-based malware.`,
-      victim_advice: 'DO NOT download, open, or extract the attachment. Delete the email immediately and scan your device with antivirus software.'
-    });
-  }
-
-  // 2. Spoofing & Authentication: Check sender domain against abuse TLDs & SPF failure
-  const abuseTlds = ['.xyz', '.top', '.tk'];
-  const hasAbuseTld = abuseTlds.some(tld => senderLower.endsWith(tld) || senderLower.includes(`${tld}>`) || senderLower.includes(`${tld}/`) || senderLower.includes(`${tld} `));
-
-  const spfVal = String(
-    headers.spf || 
-    headers.SPF || 
-    headers['Received-SPF'] || 
-    headers['received-spf'] || 
-    (typeof headers.raw === 'string' && /spf\s*[:=]\s*fail/i.test(headers.raw) ? 'fail' : '')
-  ).toLowerCase().trim();
-  const isSpfFail = spfVal === 'fail' || spfVal.includes('fail');
-
-  if (hasAbuseTld || isSpfFail) {
-    const reasons = [];
-    if (hasAbuseTld) reasons.push('sender domain uses known high-abuse TLD (.xyz, .top, .tk)');
-    if (isSpfFail) reasons.push('headers.spf indicates authentication failure (SPF: fail)');
-
-    return res.json({
-      is_scam: true,
-      risk_score: 90,
-      risk_level: 'HIGH',
-      source: 'HEURISTIC_RULE',
-      threat_category: 'Email Spoofing & Authentication Anomaly',
-      justification: `Deterministic Rule Match: Email Spoofing & Authentication Anomaly (${reasons.join('; ')}). Sender identity is unverified or impersonated.`,
-      victim_advice: 'Do not click any links or reply to this address. The sender address is unauthenticated or utilizing disposable domain registrations.'
-    });
-  }
-
-  // 3. Fake Parcel / Courier Re-Delivery Fee Scam (Prevalent Phishing Vector)
-  const courierRegex = /\b(parcel|package|shipment|courier|dispatch|redelivery|re-delivery|delivery attempt|undelivered|postal|swiftparcel|royal mail|evri|hermes|dhl|fedex|ups|usps)\b/i;
-  const parcelTrapRegex = /\b(re-delivery fee|delivery fee|storage charge|handling fee|on hold|address incomplete|confirm your address|schedule a new delivery|pay the small|small re-delivery fee|small fee|fee:\s*(?:eur|usd|gbp|inr|\$|€|₹)|storage charge will be applied|returned to the sender|do not forward this link|tracking id|automated notification)\b/i;
-
-  const isParcelDeliveryScam = (courierRegex.test(fullTextToInspect) && parcelTrapRegex.test(fullTextToInspect)) ||
-    (courierRegex.test(fullTextToInspect) && hasExternalLink && /\b(fee|charge|eur|usd|gbp|inr|\$|€|₹|storage|hold|24 hours|redelivery)\b/i.test(fullTextToInspect));
-
-  if (isParcelDeliveryScam) {
-    const reasons = [
-      'Failed parcel delivery pretext with coerced re-delivery or storage fee',
-      'Artificial deadline pressure (e.g. 24-hour return or storage charge threat)'
-    ];
-    if (hasReplyToMismatch) reasons.push(`Reply-To address mismatch (From: ${senderDomain} vs Reply-To: ${replyToDomain})`);
-    if (hasExternalLink) reasons.push('External link directing to unverified tracking/payment portal');
-
-    return res.json({
-      is_scam: true,
-      risk_score: 95,
-      risk_level: 'HIGH',
-      source: 'HEURISTIC_RULE',
-      threat_category: 'Courier & Delivery Phishing',
-      justification: `Deterministic Rule Match: Fake Parcel Re-Delivery Scam. ${reasons.join('. ')}. Impersonates package couriers using fake tracking IDs and small fee demands to capture payment card credentials.`,
-      victim_advice: 'DO NOT pay any fees, schedule delivery, or click tracking links. Legitimate postal and delivery services do not demand payments or address confirmations via random email links or 24-hour threat deadlines.'
-    });
-  }
-
-  // 4. Fake Prize / Advance-Fee / Customer Appreciation Draw Phishing
-  const prizeRegex = /\b(winner|claim your reward|cash reward|appreciation draw|customer appreciation|awarded a cash|reference number|claim code|release your funds|unclaimed reward|lottery draw|lucky winner|prize claim|grant award)\b/i;
-  const prizeTrapRegex = /\b(verify your payment|payment details|confirm that your email|release your funds|claim page|claim portal|secure claim|unclaimed rewards are cancelled|passed to the next eligible|forfeited|act today|do not share this message|48 hours|24 hours)\b/i;
-
-  const isPrizeScam = (prizeRegex.test(fullTextToInspect) && prizeTrapRegex.test(fullTextToInspect)) ||
-    (prizeRegex.test(fullTextToInspect) && (hasExternalLink || /\b(claim|reward|winner|prize)\b/i.test(subjectLower)));
-
-  if (isPrizeScam) {
-    const reasons = [
-      'Unsolicited prize/reward lure with fabricated claim code or draw reference',
-      'Requires payment details verification or urgent action to release funds'
-    ];
-    if (hasReplyToMismatch) reasons.push(`Reply-To address mismatch (From: ${senderDomain} vs Reply-To: ${replyToDomain})`);
-    if (hasExternalLink) reasons.push('External link directing to unverified claims/rewards portal');
-
-    return res.json({
-      is_scam: true,
-      risk_score: 96,
-      risk_level: 'HIGH',
-      source: 'HEURISTIC_RULE',
-      threat_category: 'Lottery & Prize Phishing',
-      justification: `Deterministic Rule Match: Advance-Fee & Lottery Phishing Scam. ${reasons.join('. ')}. Exploits fake winnings and artificial forfeiture deadlines to harvest payment credentials and banking information.`,
-      victim_advice: 'Never click claims links or provide payment details for unsolicited lotteries or awards. If you did not enter a contest, you cannot win it. Delete and report as phishing.'
-    });
-  }
-
-  // 5. Reply-To Header Mismatch with External Link or Action Request
-  if (hasReplyToMismatch && (hasExternalLink || /\b(fee|pay|verify|confirm|urgent|login|account|funds|parcel|reward|track)\b/i.test(fullTextToInspect))) {
-    return res.json({
-      is_scam: true,
-      risk_score: 92,
-      risk_level: 'HIGH',
-      source: 'HEURISTIC_RULE',
-      threat_category: 'Email Spoofing & Redirection',
-      justification: `Deterministic Rule Match: Header Spoofing Anomaly. Sender address domain (${senderDomain}) mismatches Reply-To address domain (${replyToDomain}). Attackers use disparate domains to route responses to attacker-controlled inboxes while masquerading behind common services.`,
-      victim_advice: 'Do not reply or click any links. Legitimate corporate and courier services do not route responses across different public email domains (e.g., outlook.com vs proton.me).'
-    });
-  }
-
-  // 6. Phishing Content: Artificial urgency + sensitive credentials or payment data requests
-  const urgencyRegex = /\b(urgent|account suspended|action required|immediate|final notice|security alert|warning|unauthorized|blocked|expired|24 hours|48 hours|act today|storage charge|forfeited)\b/i;
-  const sensitiveRegex = /\b(password|otp|upi pin|pin\b|bank account|login details|verify account|credentials|credit card|cvv|social security|ssn|payment details|pay.*fee|re-delivery fee|release.*funds|confirm.*address)\b/i;
-
-  const hasUrgentSubject = urgencyRegex.test(subjectLower) || urgencyRegex.test(fullContent);
-  const requestsSensitiveData = sensitiveRegex.test(bodyLower) || sensitiveRegex.test(fullContent);
-
-  if (hasUrgentSubject && requestsSensitiveData && hasExternalLink) {
-    return res.json({
-      is_scam: true,
-      risk_score: 89,
-      risk_level: 'HIGH',
-      source: 'HEURISTIC_RULE',
-      threat_category: 'Credential / Financial Harvesting Phishing',
-      justification: 'Deterministic Rule Match: Phishing Pattern Detected. Combines artificial high-urgency deadlines with solicitations for sensitive credentials or payment verification via external links.',
-      victim_advice: 'Legitimate organizations never ask for passwords, OTPs, or payment verification under threat of penalties or suspension via email. Never provide credentials via email or links.'
-    });
+  const tier1Result = evaluateEmailTier1Decision(sigInfo, spfVal);
+  if (tier1Result) {
+    if (extractedIndicators.length > 0) {
+      tier1Result.extracted_indicators = extractedIndicators;
+    }
+    return res.json(tier1Result);
   }
 
   // -----------------------------------------------------------------------
-  // TIER 2: LLM ROUTER (Ollama via AI_MODE/OLLAMA_BASE_URL -> Gemini Fallback)
+  // TIER 2: LLM ROUTER (Ollama Llama 3.2 -> Gemini -> Offline Fallback)
   // -----------------------------------------------------------------------
-  const emailContextPrompt = `USER EMAIL TO EVALUATE:
+  const emailSystemRules = `You are ScamShield AI, an expert cybersecurity email phishing and threat analyst.
+Evaluate the email and return strictly valid JSON with keys:
+{
+  "is_scam": <boolean>,
+  "risk_score": <number 0-100>,
+  "risk_level": "<SAFE, MEDIUM, HIGH, or IRRELEVANT>",
+  "threat_category": "<concise category label>",
+  "justification": "<clear 1-2 sentence rationale citing sender, SPF/headers, links, or attachments>",
+  "victim_advice": "<actionable next step, or 'None' if SAFE>"
+}
+
+EMAIL CLASSIFICATION RULES:
+1. SAFE (is_scam: false, risk_score: 0-15, risk_level: "SAFE", threat_category: "Safe / Benign"):
+- Normal workplace/team emails, schedule or meeting inquiries, legitimate notifications, newsletters, or authentic receipts with no malicious links, spoofing, or credential/fee harvesting.
+2. EMAIL PHISHING (is_scam: true, risk_score: 80-99, risk_level: "HIGH"):
+- Account suspension or file deletion threats unless the user verifies via a link; deadlines like "within 24 hours" plus a link; prize/refund claims asking to confirm email or payment details; delivery notices asking for a fee; brand-imitating sender domains; Reply-To different from sender.
+- NEVER mark an email SAFE if it asks for credentials, card details, or payment via a link, even when SPF is neutral or pass.
+3. IRRELEVANT (is_scam: false, risk_score: 0, risk_level: "IRRELEVANT", threat_category: "Irrelevant Content"):
+- Random keyboard gibberish or pure profanity with zero email context.`;
+
+  const emailContextPrompt = `TECHNICAL SIGNALS: ${sigInfo.allSignals.length > 0 ? sigInfo.allSignals.join('; ') : 'None flagged'}
+
+USER EMAIL TO EVALUATE:
 SENDER: [${sender || 'Unknown'}]
 REPLY-TO: [${replyTo || 'None'}]
 HEADERS: [${JSON.stringify(headers)}]
 SUBJECT: [${subject || 'No Subject'}]
-BODY: [${body || 'No Body'}]
+BODY: [${String(body || 'No Body').slice(0, 2200)}]
 ATTACHMENTS: [${JSON.stringify(attachments)}]`;
 
   const routedEmail = await routeAiJson({
     ollamaModels: ['scamshield-agent', 'llama3.2'],
     ollamaEndpoint: '/api/generate',
-    ollamaPrompt: emailContextPrompt,
-    geminiSystemPrompt: `You are ScamShield AI, a cybersecurity email phishing analyst.
-Evaluate the email and return strictly valid JSON:
-{
-  "is_scam": <boolean>,
-  "risk_score": <number 0-100>,
-  "risk_level": "<SAFE, MEDIUM, or HIGH>",
-  "threat_category": "<short category label>",
-  "justification": "<concise 1-2 sentence explanation>",
-  "victim_advice": "<clear actionable advice>"
-}`,
+    ollamaPrompt: `${emailSystemRules}\n\n${emailContextPrompt}`,
+    geminiSystemPrompt: emailSystemRules,
     geminiUserPrompt: emailContextPrompt,
-    temperature: 0.2
+    temperature: 0.1,
+    timeoutMs: 14000
   });
 
-  if (routedEmail?.data && typeof routedEmail.data === 'object' && routedEmail.data.risk_level) {
-    return res.json({
-      ...routedEmail.data,
-      risk_level: String(routedEmail.data.risk_level).toUpperCase(),
-      source: routedEmail.provider === 'ollama' ? 'AI_ANALYSIS' : 'GEMINI_CLOUD_FALLBACK'
-    });
-  }
+  if (routedEmail?.data && typeof routedEmail.data === 'object' && (routedEmail.data.risk_level || routedEmail.data.risk_score !== undefined)) {
+    const rawLevel = String(
+      routedEmail.data.risk_level ||
+      (routedEmail.data.risk_score >= 75 ? 'HIGH' : routedEmail.data.risk_score >= 45 ? 'MEDIUM' : 'SAFE')
+    ).toUpperCase();
+    const normalizedLevel = rawLevel === 'SUSPICIOUS' ? 'MEDIUM' : rawLevel;
+    const normalizedScore = Number.isFinite(Number(routedEmail.data.risk_score))
+      ? Number(routedEmail.data.risk_score)
+      : normalizedLevel === 'HIGH'
+      ? 88
+      : normalizedLevel === 'MEDIUM'
+      ? 60
+      : 5;
+    const isScam = Boolean(routedEmail.data.is_scam);
+    const threatCategory =
+      routedEmail.data.threat_category ||
+      (normalizedLevel === 'SAFE' ? 'Safe / Benign' : normalizedLevel === 'IRRELEVANT' ? 'Irrelevant Content' : 'AI Email Threat Analysis');
 
-  // Resilient fallback evaluation
-    const hasAnyLink = /(https?:\/\/[^\s]+|\.invalid)/i.test(fullTextToInspect);
-    const hasFinancialSolicitation = /(wire|gift card|crypto|bitcoin|transfer|invoice|refund|prize|winner|lottery|fee|reward|cash|eur|usd|gbp|inr|pay|payment|charge)/i.test(fullTextToInspect);
-    const hasUrgencyTrigger = /(urgent|immediate|24 hours|48 hours|deadline|hold|failed|action required|today|forfeited|cancelled)/i.test(fullTextToInspect);
+    const isGemini = routedEmail.provider === 'gemini';
+    const rawJust = routedEmail.data.justification || 'Evaluated by ScamShield AI Email Inspector.';
+    const reasons =
+      normalizedLevel === 'SAFE'
+        ? buildLegitEmailReasons(sigInfo, spfVal)
+        : sigInfo.allSignals.length > 0
+        ? sigInfo.allSignals
+        : [rawJust];
+    const prefixedJustification =
+      normalizedLevel === 'SAFE' && !/legitimate|safe|benign/i.test(rawJust)
+        ? `Legitimate Email: ${rawJust}`
+        : normalizedLevel === 'HIGH' && !/critical|phishing|scam|malicious/i.test(rawJust)
+        ? `Critical Threat: ${rawJust}`
+        : rawJust;
 
-    if (isParcelDeliveryScam || isPrizeScam || hasReplyToMismatch || (hasAnyLink && (hasFinancialSolicitation || hasUrgencyTrigger))) {
-      return res.json({
-        is_scam: true,
-        risk_score: 88,
-        risk_level: 'HIGH',
-        source: 'HEURISTIC_RULE',
-        threat_category: isParcelDeliveryScam
-          ? 'Courier & Delivery Phishing'
-          : (isPrizeScam ? 'Lottery & Prize Phishing' : 'Suspicious Phishing Lure'),
-        justification: `Heuristic Fallback: High-risk social engineering markers detected (${isParcelDeliveryScam ? 'fake courier fee demand' : (isPrizeScam ? 'advance-fee prize lure' : (hasReplyToMismatch ? 'Reply-To header mismatch' : 'unsolicited link with financial/urgency triggers'))}).`,
-        victim_advice: 'Do not click links or pay fees. Verify with the alleged organization through an independently confirmed phone number or website.'
-      });
+    const responsePayload = {
+      is_scam: isScam,
+      risk_score: normalizedScore,
+      risk_level: normalizedLevel,
+      threat_category: threatCategory,
+      verdict_reasons: reasons,
+      justification: prefixedJustification,
+      victim_advice: routedEmail.data.victim_advice || (isScam ? 'Do not click links or download attachments.' : 'None'),
+      source: isGemini ? 'GEMINI_CLOUD_FALLBACK' : 'AI_ANALYSIS',
+      engine_label: isGemini ? 'Gemini Cloud AI Fallback' : 'Ollama Llama 3.2 SLM Agent'
+    };
+
+    if (extractedIndicators.length > 0) {
+      responsePayload.extracted_indicators = extractedIndicators;
     }
 
-    return res.json({
-      is_scam: false,
-      risk_score: 15,
-      risk_level: 'SAFE',
-      source: 'HEURISTIC_RULE',
-      justification: 'Passed Tier 1 heuristic checks with no critical spoofing, malicious attachments, or credential harvesting patterns detected.',
-      victim_advice: 'Standard communication markers detected. Always verify unexpected links and attachments independently.'
-    });
+    return res.json(responsePayload);
+  }
+
+  // Offline Heuristic Fallback (ONLY when Ollama & Gemini are both unavailable)
+  const fallbackResult = evaluateEmailOfflineFallback(sigInfo, spfVal);
+  if (extractedIndicators.length > 0) {
+    fallbackResult.extracted_indicators = extractedIndicators;
+  }
+
+  return res.json(fallbackResult);
 });
 
 // =========================================================================

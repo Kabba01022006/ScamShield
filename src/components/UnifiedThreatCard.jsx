@@ -367,13 +367,41 @@ Timestamp: ${new Date().toISOString()}`;
         <div className="space-y-3">
           <h4 className="text-xs font-extrabold text-slate-400 dark:text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
             <Info className="w-4 h-4 text-[#00e5ff]" />
-            Threat Diagnostic Findings & Red Flags
+            {tabType === 'email'
+              ? level === 'HIGH' || score >= 75
+                ? 'Why This Email Is Critical (Phishing Breakdown)'
+                : level === 'MEDIUM' || level === 'SUSPICIOUS'
+                ? 'Why This Email Requires Caution'
+                : isIrrelevant
+                ? 'Classification Explanation'
+                : 'Why This Email Appears Legitimate'
+              : 'Threat Diagnostic Findings & Red Flags'}
           </h4>
 
           <div className="bg-slate-50/80 dark:bg-[#040711] border border-slate-200/80 dark:border-slate-800 rounded-2xl p-5 space-y-3">
             <p className="text-xs sm:text-sm text-slate-800 dark:text-slate-200 leading-relaxed font-medium">
               {result.justification || 'No detailed rationale provided.'}
             </p>
+
+            {Array.isArray(result.verdict_reasons) && result.verdict_reasons.length > 0 && (
+              <ul className="pt-2 border-t border-slate-200/70 dark:border-slate-800/80 space-y-1.5">
+                {result.verdict_reasons.map((reason, idx) => (
+                  <li
+                    key={idx}
+                    className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 font-medium"
+                  >
+                    {level === 'HIGH' || score >= 75 ? (
+                      <ShieldAlert className="w-3.5 h-3.5 text-rose-500 shrink-0 mt-0.5" />
+                    ) : level === 'MEDIUM' || level === 'SUSPICIOUS' ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                    ) : (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                    )}
+                    <span>{reason}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </div>
 
