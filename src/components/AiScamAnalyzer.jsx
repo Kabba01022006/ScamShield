@@ -262,6 +262,7 @@ export const AiScamAnalyzer = ({ onExportToReport }) => {
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [pasted, setPasted] = useState(false);
+  const [scanRefreshKey, setScanRefreshKey] = useState(0);
 
   // Cycling scanning animation
   useEffect(() => {
@@ -598,6 +599,7 @@ export const AiScamAnalyzer = ({ onExportToReport }) => {
 
       const data = await response.json();
       setResult(data);
+      setScanRefreshKey((prev) => prev + 1);
 
     } catch (err) {
       console.error('Threat analysis error:', err);
@@ -626,7 +628,7 @@ export const AiScamAnalyzer = ({ onExportToReport }) => {
     <div className="max-w-4xl mx-auto space-y-6">
 
       {/* LIVE STATS BANNER */}
-      <StatsBanner />
+      <StatsBanner refreshKey={scanRefreshKey} />
 
       {/* NAVIGATION TABS (SMS/Text, Phone Lookup, Email Analyzer) */}
       <div className="bg-slate-100/90 dark:bg-[#080d1a]/90 p-1.5 rounded-2xl border border-slate-200/90 dark:border-cyan-500/20 grid grid-cols-1 sm:grid-cols-3 gap-1.5 shadow-sm backdrop-blur-xl">

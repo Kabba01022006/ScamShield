@@ -34,6 +34,7 @@ app.use('/api/', limiter);
 
 const MYSQL_PASSWORD = process.env.DB_PASSWORD || process.env.MYSQL_PASSWORD || '';
 const messageMemoryCache = new Map();
+const memoryScanStats = { totalScans: 0, threatsFlagged: 0 };
 const isVercel = Boolean(process.env.VERCEL);
 const hasRemoteDbConfig = Boolean(
   process.env.DATABASE_URL ||
@@ -513,7 +514,9 @@ app.post('/api/analyze', async (req, res) => {
 
     // 1. Check In-Memory Cache (keyed per AI endpoint/mode + message)
     if (messageMemoryCache.has(cacheKey)) {
-      return res.json(messageMemoryCache.get(cacheKey));
+      const cached = messageMemoryCache.get(cacheKey);
+      await recordScanStat(Boolean(cached?.is_scam));
+      return res.json(cached);
     }
 
     const extractedIndicators = extractNonBlockingEntities(message);
@@ -598,6 +601,7 @@ CLASSIFICATION RULES:
       messageMemoryCache.set(cacheKey, aiResult);
     }
 
+    await recordScanStat(Boolean(aiResult?.is_scam));
     res.json(aiResult);
 
   } catch (err) {
@@ -690,12 +694,23 @@ async function ensureDatabaseSchema() {
       );
     `);
 
-    // 4. Drop legacy tables if they exist
+    // 4. Scan Metrics Counter Table (persists live analyzer runs & threats flagged)
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS scan_metrics (
+        id TINYINT PRIMARY KEY,
+        total_scans INT NOT NULL DEFAULT 0,
+        threats_flagged INT NOT NULL DEFAULT 0,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+      );
+    `);
+    await db.execute('INSERT IGNORE INTO scan_metrics (id, total_scans, threats_flagged) VALUES (1, 0, 0)');
+
+    // 5. Drop legacy tables if they exist
     await db.execute('DROP TABLE IF EXISTS dataset_records');
     await db.execute('DROP TABLE IF EXISTS kaggle_records');
     await db.execute('DROP TABLE IF EXISTS threat_cache');
 
-    console.log('✅ Database verified: complaints, phone_threat_records & email_threat_records active');
+    console.log('✅ Database verified: complaints, phone_threat_records, email_threat_records & scan_metrics active');
     await ensureAuthSchema(db);
     await ensureDbProgrammableObjects(db);
   } catch (err) {
@@ -706,6 +721,20 @@ if (db) {
   ensureDatabaseSchema();
 } else {
   console.log('ℹ️ Running in serverless mode without remote MySQL config; using built-in threat seed & AI fallback.');
+}
+
+async function recordScanStat(isScam) {
+  memoryScanStats.totalScans += 1;
+  if (isScam) memoryScanStats.threatsFlagged += 1;
+  if (!db) return;
+  try {
+    await db.execute(
+      'UPDATE scan_metrics SET total_scans = total_scans + 1, threats_flagged = threats_flagged + ? WHERE id = 1',
+      [isScam ? 1 : 0]
+    );
+  } catch (err) {
+    console.warn('⚠️ scan_metrics update skipped:', err.message);
+  }
 }
 
 app.get('/api/health', (req, res) => {
@@ -837,7 +866,7 @@ app.post('/api/analyze-phone', async (req, res) => {
         );
 
         if (existingRecord.is_scam) {
-          return res.json({
+          const payloadOut = {
             is_scam: true,
             risk_score: 95,
             risk_level: 'HIGH',
@@ -848,7 +877,9 @@ app.post('/api/analyze-phone', async (req, res) => {
             country_code: existingRecord.country_code,
             justification: `Database Threat Record Match: Flagged with ${updatedReportCount} community report(s) under threat category '${existingRecord.threat_category}'. Carrier: ${existingRecord.carrier || 'Unknown'}, Country: ${existingRecord.country_code || 'IN'}.`,
             victim_advice: 'Do not answer or return calls from this number. Block the caller immediately and report to National Cyber Crime Portal (1930).'
-          });
+          };
+          await recordScanStat(true);
+          return res.json(payloadOut);
         }
       }
     } catch (dbErr) {
@@ -858,6 +889,7 @@ app.post('/api/analyze-phone', async (req, res) => {
         (p) => p.phone_number === normalizedNumber || p.phone_number === `+${digitsOnly}` || p.phone_number.endsWith(nationalDigits)
       );
       if (seedMatch) {
+        await recordScanStat(true);
         return res.json({
           is_scam: true,
           risk_score: 95,
@@ -938,6 +970,7 @@ app.post('/api/analyze-phone', async (req, res) => {
       }
     }
 
+    await recordScanStat(Boolean(heuristicResult?.is_scam));
     return res.json({
       ...heuristicResult,
       ...(updatedReportCount !== null ? { report_count: updatedReportCount } : {})
@@ -1538,6 +1571,7 @@ app.post('/api/analyze-email', async (req, res) => {
     if (extractedIndicators.length > 0) {
       tier1Result.extracted_indicators = extractedIndicators;
     }
+    await recordScanStat(Boolean(tier1Result.is_scam));
     return res.json(tier1Result);
   }
 
@@ -1633,6 +1667,7 @@ ATTACHMENTS: [${JSON.stringify(attachments)}]`;
       responsePayload.extracted_indicators = extractedIndicators;
     }
 
+    await recordScanStat(Boolean(responsePayload.is_scam));
     return res.json(responsePayload);
   }
 
@@ -1642,6 +1677,7 @@ ATTACHMENTS: [${JSON.stringify(attachments)}]`;
     fallbackResult.extracted_indicators = extractedIndicators;
   }
 
+  await recordScanStat(Boolean(fallbackResult.is_scam));
   return res.json(fallbackResult);
 });
 
@@ -1928,6 +1964,7 @@ app.get('/api/auth/login-logs', async (req, res) => {
 // SYSTEM STATS ENDPOINT
 // =========================================================================
 app.get('/api/stats', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const [[phoneCount]] = db
       ? await db.execute('SELECT COUNT(*) as cnt FROM phone_threat_records WHERE is_scam = 1').catch(() => [[{ cnt: SEEDED_PHONE_THREATS.length }]])
@@ -1935,14 +1972,21 @@ app.get('/api/stats', async (req, res) => {
     const [[emailCount]] = db
       ? await db.execute('SELECT COUNT(*) as cnt FROM email_threat_records').catch(() => [[{ cnt: SEEDED_EMAIL_THREATS.length }]])
       : [[{ cnt: SEEDED_EMAIL_THREATS.length }]];
-    
+    const [[scanRow]] = db
+      ? await db
+          .execute('SELECT total_scans, threats_flagged FROM scan_metrics WHERE id = 1 LIMIT 1')
+          .catch(() => [[{ total_scans: memoryScanStats.totalScans, threats_flagged: memoryScanStats.threatsFlagged }]])
+      : [[{ total_scans: memoryScanStats.totalScans, threats_flagged: memoryScanStats.threatsFlagged }]];
+
     const phones = phoneCount?.cnt || 0;
     const emails = emailCount?.cnt || 0;
     const totalThreatRecords = phones + emails;
+    const extraScans = scanRow?.total_scans ?? memoryScanStats.totalScans;
+    const extraThreats = scanRow?.threats_flagged ?? memoryScanStats.threatsFlagged;
 
     res.json({
-      totalAnalyses: totalThreatRecords + 142,
-      scamsDetected: totalThreatRecords + 98,
+      totalAnalyses: totalThreatRecords + 142 + extraScans,
+      scamsDetected: totalThreatRecords + 98 + extraThreats,
       phoneThreats: phones,
       emailThreats: emails,
       datasetSize: totalThreatRecords,
@@ -1950,8 +1994,8 @@ app.get('/api/stats', async (req, res) => {
     });
   } catch (err) {
     res.json({
-      totalAnalyses: 154,
-      scamsDetected: 110,
+      totalAnalyses: 154 + memoryScanStats.totalScans,
+      scamsDetected: 110 + memoryScanStats.threatsFlagged,
       phoneThreats: 5,
       emailThreats: 7,
       datasetSize: 12,

@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ShieldCheck, Database, Zap, Activity } from 'lucide-react';
 import { API_BASE_URL } from '../config';
 
-export const StatsBanner = () => {
+export const StatsBanner = ({ refreshKey = 0 }) => {
   const [stats, setStats] = useState({
     totalAnalyses: 0,
     scamsDetected: 0,
@@ -11,13 +11,13 @@ export const StatsBanner = () => {
   });
 
   useEffect(() => {
-    fetch(`${API_BASE_URL}/api/stats`)
+    fetch(`${API_BASE_URL}/api/stats`, { cache: 'no-store' })
       .then(res => res.json())
       .then(data => {
         if (!data.error) setStats(data);
       })
       .catch(err => console.error('Failed to load stats:', err));
-  }, []);
+  }, [refreshKey]);
 
   return (
     <div className="grid grid-cols-2 md:grid-cols-4 gap-4 max-w-4xl mx-auto mb-6">
