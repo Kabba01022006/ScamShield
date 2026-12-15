@@ -1,4 +1,6 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+dotenv.config();
+dotenv.config({ path: new URL('./.env', import.meta.url) });
 import express from 'express';
 import mysql from 'mysql2/promise';
 import cors from 'cors';
@@ -6,7 +8,7 @@ import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import { generateRecoveryChatReply, extractComplaintDraftFromChat } from './recoveryAssistant.js';
 import { parseUploadedReport, isSupportedReportFile, normalizeAndDedupeIdentifiers } from './services/reportParser.js';
-import { routeAiJson, checkOllamaHealth, callOllamaJson, getAiConfig, shouldTryOllama } from './aiRouter.js';
+import { routeAiJson, checkOllamaHealth, getAiConfig, shouldTryOllama } from './aiRouter.js';
 import { getCloudApiKey } from './geminiFallback.js';
 import {
   ensureAuthSchema,
@@ -507,7 +509,7 @@ app.post('/api/analyze', async (req, res) => {
 
   try {
     const aiConfig = getAiConfig();
-    const cacheKey = `${aiConfig.ollamaBaseUrl}::${aiConfig.aiMode}::${message}`;
+    const cacheKey = `${aiConfig.ollamaBaseUrl}::${aiConfig.aiMode}::${aiConfig.hasCloudKey}::${message}`;
 
     // 1. Check In-Memory Cache (keyed per AI endpoint/mode + message)
     if (messageMemoryCache.has(cacheKey)) {
@@ -516,10 +518,20 @@ app.post('/api/analyze', async (req, res) => {
 
     const extractedIndicators = extractNonBlockingEntities(message);
 
-    // 2. SLM-First Classification (Ollama Llama 3.2 primary, 14s timeout)
+    // 2. SLM-First Classification (Ollama Llama 3.2 -> Gemini Cloud Fallback -> Offline Heuristics)
     let aiResult = null;
 
-    const smsPrompt = `You are ScamShield AI, an intelligent cyber fraud and scam detection engine.
+    const smsSystemRules = `You are ScamShield AI, an intelligent cyber fraud and scam detection engine.
+Return strictly valid JSON with keys:
+{
+  "is_scam": <boolean>,
+  "risk_score": <number 0-100>,
+  "risk_level": "<SAFE, SUSPICIOUS, HIGH, or IRRELEVANT>",
+  "threat_category": "<concise category label>",
+  "justification": "<1-2 sentence explanation>",
+  "victim_advice": "<actionable advice, or 'None' if SAFE>"
+}
+
 CLASSIFICATION RULES:
 1. SAFE / BENIGN (is_scam: false, risk_score: 0-15, risk_level: "SAFE", threat_category: "Safe / Benign"):
 - Genuine e-commerce doorstep delivery OTP alerts (e.g. "Your Amazon order #408-9283741-1122334 is out for delivery today. Share OTP 4829 with the delivery executive only at the doorstep upon receiving your package.") when there are NO external links, NO APK downloads, and NO unknown callback phone numbers.
@@ -530,60 +542,45 @@ CLASSIFICATION RULES:
 3. SUSPICIOUS / SOCIAL ENGINEERING (is_scam: false, risk_score: 55-75, risk_level: "SUSPICIOUS"):
 - Unsolicited wrong-number / mistaken-contact / conference-summit openers, or urgent manager/colleague/relative UPI transfer favors with a promise to reimburse later (without links).
 4. IRRELEVANT (is_scam: false, risk_score: 0, risk_level: "IRRELEVANT", threat_category: "Irrelevant Content"):
-- Random keyboard gibberish, profanity, or off-topic banter with no fraud, delivery, or social-engineering context.
+- Random keyboard gibberish, profanity, or off-topic banter with no fraud, delivery, or social-engineering context.`;
 
-USER MESSAGE TO EVALUATE:
-"${message}"`;
+    const smsUserPrompt = `USER MESSAGE TO EVALUATE:\n"${message}"`;
 
-    if (aiConfig.aiMode !== 'cloud') {
-      const candidateModels = ['scamshield-agent', 'llama3.2'];
-      for (const model of candidateModels) {
-        try {
-          const parsed = await callOllamaJson({
-            endpoint: '/api/generate',
-            model,
-            prompt: smsPrompt,
-            temperature: 0.2,
-            timeoutMs: 14000
-          });
-          if (parsed && typeof parsed === 'object' && (parsed.risk_level || parsed.risk_score !== undefined)) {
-            const normalizedLevel = String(
-              parsed.risk_level || (parsed.risk_score >= 75 ? 'HIGH' : parsed.risk_score >= 45 ? 'SUSPICIOUS' : 'SAFE')
-            ).toUpperCase();
-            aiResult = {
-              is_scam: Boolean(parsed.is_scam),
-              risk_score: Number.isFinite(Number(parsed.risk_score)) ? Number(parsed.risk_score) : (normalizedLevel === 'HIGH' ? 85 : normalizedLevel === 'SUSPICIOUS' ? 60 : 0),
-              risk_level: normalizedLevel,
-              threat_category: parsed.threat_category || (normalizedLevel === 'SAFE' ? 'Safe / Benign' : normalizedLevel === 'IRRELEVANT' ? 'Irrelevant Content' : 'AI Threat Classification'),
-              justification: parsed.justification || 'Evaluated by Ollama Llama 3.2 SLM Agent.',
-              victim_advice: parsed.victim_advice || 'None',
-              source: 'AI_ANALYSIS',
-              engine_label: 'Ollama Llama 3.2 SLM Agent'
-            };
-            break;
-          }
-        } catch (ollamaErr) {
-          console.warn(`⚠️ Ollama (${model}) failed at ${aiConfig.ollamaBaseUrl}:`, ollamaErr.message);
-        }
-      }
-    } else if (aiConfig.hasCloudKey) {
-      const cloudRes = await routeAiJson({
-        ollamaModels: [],
-        geminiSystemPrompt: `You are ScamShield AI, an intelligent cyber fraud and scam detection engine. Classify strictly in JSON with keys: is_scam, risk_score (0-100), risk_level (SAFE|SUSPICIOUS|HIGH|IRRELEVANT), threat_category, justification, victim_advice.`,
-        geminiUserPrompt: `USER MESSAGE TO EVALUATE:\n"${message}"`,
-        temperature: 0.2
-      });
-      if (cloudRes?.data?.risk_level) {
-        aiResult = {
-          ...cloudRes.data,
-          risk_level: String(cloudRes.data.risk_level).toUpperCase(),
-          source: 'GEMINI_CLOUD_FALLBACK',
-          engine_label: 'Gemini Cloud AI Fallback'
-        };
-      }
+    const routedSms = await routeAiJson({
+      ollamaModels: ['scamshield-agent', 'llama3.2'],
+      ollamaEndpoint: '/api/generate',
+      ollamaPrompt: `${smsSystemRules}\n\n${smsUserPrompt}`,
+      geminiSystemPrompt: smsSystemRules,
+      geminiUserPrompt: smsUserPrompt,
+      temperature: 0.2,
+      timeoutMs: 14000
+    });
+
+    if (routedSms?.data && typeof routedSms.data === 'object' && (routedSms.data.risk_level || routedSms.data.risk_score !== undefined)) {
+      const parsed = routedSms.data;
+      const normalizedLevel = String(
+        parsed.risk_level || (parsed.risk_score >= 75 ? 'HIGH' : parsed.risk_score >= 45 ? 'SUSPICIOUS' : 'SAFE')
+      ).toUpperCase();
+      const isGemini = routedSms.provider === 'gemini';
+      aiResult = {
+        is_scam: Boolean(parsed.is_scam),
+        risk_score: Number.isFinite(Number(parsed.risk_score))
+          ? Number(parsed.risk_score)
+          : (normalizedLevel === 'HIGH' ? 85 : normalizedLevel === 'SUSPICIOUS' ? 60 : 0),
+        risk_level: normalizedLevel,
+        threat_category:
+          parsed.threat_category ||
+          (normalizedLevel === 'SAFE' ? 'Safe / Benign' : normalizedLevel === 'IRRELEVANT' ? 'Irrelevant Content' : 'AI Threat Classification'),
+        justification:
+          parsed.justification ||
+          (isGemini ? 'Evaluated by Gemini Cloud AI Fallback.' : 'Evaluated by Ollama Llama 3.2 SLM Agent.'),
+        victim_advice: parsed.victim_advice || 'None',
+        source: isGemini ? 'GEMINI_CLOUD_FALLBACK' : 'AI_ANALYSIS',
+        engine_label: isGemini ? 'Gemini Cloud AI Fallback' : 'Ollama Llama 3.2 SLM Agent'
+      };
     }
 
-    // 3. Offline Heuristic Fallback (ONLY when Ollama failed / timed out / invalid JSON)
+    // 3. Offline Heuristic Fallback (ONLY when BOTH Ollama and Gemini failed / unavailable)
     if (!aiResult) {
       aiResult = runOfflineHeuristicFallback(message);
     }
